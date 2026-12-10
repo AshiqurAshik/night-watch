@@ -1,7 +1,9 @@
 
 const pool = require('../../config/database');
 
-async function createSession(client, session) {
+async function createSession(client, event) {
+  const { session_id, config } = event;
+
   const query = `
     INSERT INTO sessions (
       session_id,
@@ -16,11 +18,11 @@ async function createSession(client, session) {
   `;
 
   const values = [
-    session.session_id,
-    session.night_start,
-    session.night_end,
-    session.hold_capacity_per_hour,
-    session.gap_timeout_ms,
+    session_id,
+    config.night_start,
+    config.night_end,
+    config.hold_capacity_per_hour,
+    config.gap_timeout_ms,
   ];
 
   const result = await client.query(query, values);
@@ -49,6 +51,30 @@ async function createAccounts(client, sessionId, accounts) {
   }
 }
 
+async function createRuleset(client, sessionId, ruleset, compiledRules) {
+  const query = `
+    INSERT INTO rulesets (
+      session_id,
+      version,
+      raw_rules,
+      compiled_rules,
+      is_active,
+      compilation_success
+    )
+    VALUES ($1, $2, $3, $4, TRUE, TRUE)
+    RETURNING *;
+  `;
+
+  const result = await client.query(query, [
+    sessionId,
+    ruleset.version,
+    JSON.stringify(ruleset),
+    JSON.stringify(compiledRules),
+  ]);
+
+  return result.rows[0];
+}
+
 async function findSession(sessionId) {
   const result = await pool.query(
     'SELECT * FROM sessions WHERE session_id = $1',
@@ -61,5 +87,6 @@ async function findSession(sessionId) {
 module.exports = {
   createSession,
   createAccounts,
+  createRuleset,
   findSession,
 };
