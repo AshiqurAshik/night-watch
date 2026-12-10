@@ -29,4 +29,10 @@ describe('GET /health', () => {
     expect(res.body.error).toBe('INTERNAL_SERVER_ERROR');
     spy.mockRestore();
   });
+
+  test('returns 404 NOT_FOUND for unknown routes', async () => {
+    const res = await request(app).get('/unknown-route');
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('NOT_FOUND');
+  });
 });

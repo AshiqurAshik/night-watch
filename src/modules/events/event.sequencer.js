@@ -120,7 +120,6 @@ async function drainConsecutivePending(client, session) {
     if (session.status === 'ENDED') {
       const endedResponse = {
         error: 'SESSION_ENDED',
-        message: 'Session has already ended.',
       };
       await eventRepository.markEventProcessed(
         client,

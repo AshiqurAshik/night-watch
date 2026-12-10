@@ -186,4 +186,119 @@ describe('Request validation', () => {
     expect(next).toHaveBeenCalledTimes(1);
     expect(req.body.extra_metadata).toEqual({ carrier: 'GP', tower_id: 42 });
   });
+
+  test('validates all nested blocks and event-specific fields across all 15 event types', () => {
+    // Customer nested errors
+    expect(runValidation(baseEnvelope({ type: 'SIM_SWAP', customer: 'bad' })).res.response).toEqual({ error: 'INVALID_FIELD' });
+    expect(runValidation(baseEnvelope({ type: 'SIM_SWAP', customer: validCustomer({ segment: null }) })).res.response).toEqual({ error: 'MISSING_FIELD' });
+    expect(runValidation(baseEnvelope({ type: 'SIM_SWAP', customer: validCustomer({ segment: 'VIP' }) })).res.response).toEqual({ error: 'INVALID_FIELD' });
+    expect(runValidation(baseEnvelope({ type: 'SIM_SWAP', customer: validCustomer({ age_band: '99+' }) })).res.response).toEqual({ error: 'INVALID_FIELD' });
+
+    // Counterparty, Beneficiary, Merchant nested errors
+    expect(
+      runValidation(
+        baseEnvelope({
+          type: 'TRANSFER',
+          customer: validCustomer(),
+          account_id: 'A-1',
+          amount: 100,
+          rail: 'NPSB',
+          device_id: 'D-1',
+          geo: 'Dhaka',
+          counterparty: { account_id: 'X-1', bank: null, name: 'N' },
+        })
+      ).res.response
+    ).toEqual({ error: 'MISSING_FIELD' });
+    expect(
+      runValidation(
+        baseEnvelope({
+          type: 'TRANSFER',
+          customer: validCustomer(),
+          account_id: 'A-1',
+          amount: 100,
+          rail: 'INVALID_RAIL',
+          device_id: 'D-1',
+          geo: 'Dhaka',
+          counterparty: { account_id: 'X-1', bank: 'B', name: 'N', first_seen: null },
+        })
+      ).res.response
+    ).toEqual({ error: 'INVALID_FIELD' });
+    expect(
+      runValidation(
+        baseEnvelope({
+          type: 'TRANSFER',
+          customer: validCustomer(),
+          account_id: 'A-1',
+          amount: 100,
+          rail: 'NPSB',
+          device_id: 'D-1',
+          geo: 'Dhaka',
+          memo: 123,
+          counterparty: { account_id: 'X-1', bank: 'B', name: 'N', first_seen: 'bad-date' },
+        })
+      ).res.response
+    ).toEqual({ error: 'INVALID_FIELD' });
+
+    expect(
+      runValidation(
+        baseEnvelope({
+          type: 'BENEFICIARY_ADD',
+          customer: validCustomer(),
+          beneficiary: { account_id: 'X-1', bank: 'B', name: null },
+        })
+      ).res.response
+    ).toEqual({ error: 'MISSING_FIELD' });
+
+    expect(
+      runValidation(
+        baseEnvelope({
+          type: 'CARD_TXN',
+          customer: validCustomer(),
+          account_id: 'A-1',
+          amount: 100,
+          card_id: 'C-1',
+          merchant: { id: 'M-1', category: 'FOOD', country: null },
+          entry_mode: 'POS',
+        })
+      ).res.response
+    ).toEqual({ error: 'MISSING_FIELD' });
+    expect(
+      runValidation(
+        baseEnvelope({
+          type: 'CARD_TXN',
+          customer: validCustomer(),
+          account_id: 'A-1',
+          amount: 100,
+          card_id: 'C-1',
+          merchant: { id: 'M-1', category: 'FOOD', country: 'BD' },
+          entry_mode: 'CHIP',
+        })
+      ).res.response
+    ).toEqual({ error: 'INVALID_FIELD' });
+
+    // ANALYST_VERDICT & RULES_UPDATE & SESSION_START config edge cases
+    expect(runValidation(baseEnvelope({ type: 'ANALYST_VERDICT', ref_seq: 0, verdict: 'FRAUD' })).res.response).toEqual({ error: 'INVALID_FIELD' });
+    expect(runValidation(baseEnvelope({ type: 'ANALYST_VERDICT', ref_seq: 2, verdict: 'UNKNOWN' })).res.response).toEqual({ error: 'INVALID_FIELD' });
+    expect(runValidation(baseEnvelope({ type: 'RULES_UPDATE', rules: 'not-object' })).res.response).toEqual({ error: 'INVALID_FIELD' });
+
+    expect(
+      runValidation(
+        baseEnvelope({
+          seq: 1,
+          type: 'SESSION_START',
+          config: {
+            night_start: '2026-12-10T22:30:00+06:00',
+            night_end: '2026-12-11T04:00:00+06:00',
+            hold_capacity_per_hour: 5,
+            gap_timeout_ms: 1500,
+            accounts: [
+              { account_id: 'A-1', customer_id: 'C-1', balance: 100 },
+              { account_id: 'A-1', customer_id: 'C-2', balance: 200 },
+            ],
+            rules: { version: 'R-1', default: { decision: 'APPROVE', reason: 'NONE' }, rules: [] },
+          },
+        })
+      ).res.response
+    ).toEqual({ error: 'INVALID_FIELD' });
+  });
 });

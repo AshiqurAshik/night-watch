@@ -1205,4 +1205,25 @@ describe('POST /decide — Part 2 integration suite', () => {
     expect(seq7.status).toBe(200);
     expect(seq7.body.balance_after).toBe(49000);
   });
+
+  test('Concurrent duplicate of a PENDING out-of-order event waits and replays identical response once gap closes', async () => {
+    await request(app).post('/decide').send(makeSessionStart('S-PEND-DUP'));
+
+    const tx3 = makeTransfer('S-PEND-DUP', 3, '2026-12-10T22:42:00+06:00', { amount: 4000 });
+    const p3a = request(app).post('/decide').send(tx3);
+    await new Promise((r) => setTimeout(r, 40));
+    const p3b = request(app).post('/decide').send(tx3);
+    await new Promise((r) => setTimeout(r, 40));
+    const p2 = request(app).post('/decide').send(
+      makeTransfer('S-PEND-DUP', 2, '2026-12-10T22:41:00+06:00', { amount: 1000 })
+    );
+
+    const [r2, r3a, r3b] = await Promise.all([p2, p3a, p3b]);
+    expect(r2.status).toBe(200);
+    expect(r2.body.balance_after).toBe(99000);
+    expect(r3a.status).toBe(200);
+    expect(r3b.status).toBe(200);
+    expect(r3a.body).toEqual(r3b.body);
+    expect(r3a.body.balance_after).toBe(95000);
+  });
 });

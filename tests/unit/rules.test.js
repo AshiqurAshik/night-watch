@@ -298,4 +298,59 @@ describe('Natural Language Rule Engine', () => {
     expect(res.success).toBe(true);
     expect(elapsedMs).toBeLessThan(8000);
   });
+
+  test('parses all English phrasing variants (memo lists, neither/nor, When..., segments, dormancy, age, pct, in/not_in/is_missing)', () => {
+    const ruleset = {
+      version: 'R-VARIANTS',
+      default: { decision: 'APPROVE', reason: 'NONE' },
+      rules: [
+        {
+          id: 'R-MEMO',
+          priority: 10,
+          enabled: true,
+          text: 'If memo contains "urgent" or "crypto" and rail is NPSB and entry mode is ONLINE, then hold it for the analysts as social engineering scam.',
+        },
+        {
+          id: 'R-DORMANT',
+          priority: 20,
+          enabled: true,
+          text: "When customer's segment is business and customer has been dormant for 90 days or more and the account age is 30 days or less, decline it as dormant reactivation.",
+        },
+        {
+          id: 'R-PCT',
+          priority: 30,
+          enabled: true,
+          text: 'If the amount is more than 1000 Taka and the amount is less than 50000 Taka and the amount is at least 300% of monthly average, then hold it for the analysts as mule activity.',
+        },
+        {
+          id: 'R-NEITHER',
+          priority: 40,
+          enabled: true,
+          text: 'If neither event.rail is INTERNAL nor counterparty.first_seen is missing and event.merchant.country is not one of ["BD", "SG"], then hold it for the analysts as card testing.',
+        },
+      ],
+    };
+
+    const compiled = compileRuleset(ruleset);
+    expect(compiled.success).toBe(true);
+    expect(compiled.compiledRules.rules).toHaveLength(4);
+    expect(compiled.compiledRules.rules[0].when.all[0]).toEqual({
+      fact: 'event.memo',
+      op: 'contains_any',
+      value: ['urgent', 'crypto'],
+    });
+    expect(compiled.compiledRules.rules[1].then.reason).toBe('DORMANT_REACTIVATION');
+    expect(compiled.compiledRules.rules[3].when.all[0]).toHaveProperty('not');
+
+    // Verify validator rejects bad structures cleanly
+    expect(compileRuleset('not-obj').success).toBe(false);
+    expect(compileRuleset({ version: '', default: null, rules: 'nope' }).success).toBe(false);
+    expect(
+      compileRuleset({
+        version: 'R-X',
+        default: { decision: 'APPROVE', reason: 'NONE' },
+        rules: [{ id: '', priority: 'x', enabled: 'yes', text: '' }],
+      }).success
+    ).toBe(false);
+  });
 });

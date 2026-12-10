@@ -353,12 +353,25 @@ function parseAtomicPredicate(rawClause) {
     };
   }
 
+  const normalizeKeyword = (name) => {
+    if (
+      name.startsWith('event.') ||
+      name.startsWith('f.') ||
+      name.startsWith('account.') ||
+      name.startsWith('txn.') ||
+      name.startsWith('counterparty.')
+    ) {
+      return name;
+    }
+    return `event.${name}`;
+  };
+
   // 12. Direct keyword expressions (all 10 operators)
   m = clause.match(
     /^([a-z][a-z0-9_.]*)\s+(is\s+missing|is\s+null|is\s+absent|is_missing)$/i
   );
   if (m && isKnownKeyword(m[1])) {
-    return { fact: m[1], op: 'is_missing' };
+    return { fact: normalizeKeyword(m[1]), op: 'is_missing' };
   }
 
   m = clause.match(
@@ -367,7 +380,7 @@ function parseAtomicPredicate(rawClause) {
   if (m && isKnownKeyword(m[1])) {
     const items = parseValueList(m[3]).map((v) => String(v));
     if (items.length === 0) return null;
-    return { fact: m[1], op: 'contains_any', value: items };
+    return { fact: normalizeKeyword(m[1]), op: 'contains_any', value: items };
   }
 
   m = clause.match(
@@ -377,14 +390,14 @@ function parseAtomicPredicate(rawClause) {
     const op = /not/i.test(m[2]) ? 'not_in' : 'in';
     const items = parseValueList(m[3]);
     if (items.length === 0) return null;
-    return { fact: m[1], op, value: items };
+    return { fact: normalizeKeyword(m[1]), op, value: items };
   }
 
   m = clause.match(
     /^([a-z][a-z0-9_.]*)\s*(<=|>=|!=|<>|==|=|<|>|\bgte\b|\blte\b|\bgt\b|\blt\b|\bneq\b|\beq\b|\bis\s+at\s+least\b|\bis\s+at\s+most\b|\bis\s+more\s+than\b|\bis\s+greater\s+than\b|\bis\s+less\s+than\b|\bis\s+not\b|\bis\b)\s+(.+)$/i
   );
   if (m && isKnownKeyword(m[1])) {
-    const fact = m[1];
+    const fact = normalizeKeyword(m[1]);
     const rawOp = m[2].toLowerCase().replace(/\s+/g, ' ');
     const val = parseScalarValue(m[3]);
 
@@ -523,8 +536,20 @@ function parseConditionExpression(conditionText) {
     return { ok: false, error: 'Empty condition expression.' };
   }
 
+  const andParts = splitTopLevelLogical(trimmed, 'AND');
+  if (andParts.length > 1) {
+    const children = [];
+    for (let part of andParts) {
+      part = part.replace(/^both\s+/i, '').trim();
+      const parsed = parseConditionExpression(part);
+      if (!parsed.ok) return parsed;
+      children.push(parsed.condition);
+    }
+    return { ok: true, condition: { all: children } };
+  }
+
   // Handle "not (...)" or "it is not the case that ..."
-  const notPrefixMatch = trimmed.match(/^(?:it\s+is\s+not\s+the\s+case\s+that|not)\s+(\(.+\))$/i);
+  const notPrefixMatch = trimmed.match(/^(?:it\s+is\s+not\s+the\s+case\s+that|not)\s+(.+)$/i);
   if (notPrefixMatch) {
     const inner = parseConditionExpression(notPrefixMatch[1]);
     if (!inner.ok) return inner;
@@ -541,18 +566,6 @@ function parseConditionExpression(conditionText) {
     return { ok: true, condition: { not: { any: [left.condition, right.condition] } } };
   }
 
-  const andParts = splitTopLevelLogical(trimmed, 'AND');
-  if (andParts.length > 1) {
-    const children = [];
-    for (let part of andParts) {
-      part = part.replace(/^both\s+/i, '').trim();
-      const parsed = parseConditionExpression(part);
-      if (!parsed.ok) return parsed;
-      children.push(parsed.condition);
-    }
-    return { ok: true, condition: { all: children } };
-  }
-
   const withoutEither = /^either\s+/i.test(trimmed)
     ? trimmed.replace(/^either\s+/i, '').trim()
     : trimmed;
@@ -560,12 +573,18 @@ function parseConditionExpression(conditionText) {
   const orParts = splitTopLevelLogical(withoutEither, 'OR');
   if (orParts.length > 1) {
     const children = [];
+    let allParsed = true;
     for (const part of orParts) {
       const parsed = parseConditionExpression(part);
-      if (!parsed.ok) return parsed;
+      if (!parsed.ok) {
+        allParsed = false;
+        break;
+      }
       children.push(parsed.condition);
     }
-    return { ok: true, condition: { any: children } };
+    if (allParsed) {
+      return { ok: true, condition: { any: children } };
+    }
   }
 
   const pred = parseAtomicPredicate(withoutEither);
