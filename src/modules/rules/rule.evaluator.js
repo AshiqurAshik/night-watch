@@ -1,16 +1,11 @@
-const { DECISIONS, EVENT_TYPES } = require('../../utils/constants');
-const { OUTGOING_PAYMENT_TYPES } = require('./keyword.registry');
+const { DECISIONS } = require('../../utils/constants');
+const { computeFact } = require('../decisions/facts.engine');
 
 const DECISION_SEVERITY = {
   [DECISIONS.APPROVE]: 1,
   [DECISIONS.HOLD]: 2,
   [DECISIONS.DECLINE]: 3,
 };
-
-function minutesBetween(laterTs, earlierTs) {
-  const diffMs = new Date(laterTs).getTime() - new Date(earlierTs).getTime();
-  return Math.floor(diffMs / 60000);
-}
 
 function compareValues(actual, op, expected) {
   if (actual === null || actual === undefined) return false;
@@ -28,183 +23,6 @@ function compareValues(actual, op, expected) {
     default:
       return false;
   }
-}
-
-function computeFact(factName, node, context) {
-  const { event, historyEvents, fraudulentPayees } = context;
-  const eventMs = new Date(event.ts).getTime();
-  const customerId = event.customer ? event.customer.id : null;
-  const accountId = event.account_id || null;
-
-  if (factName === 'f.mins_since_sim_swap') {
-    let latestMs = null;
-    for (const prev of historyEvents) {
-      if (
-        prev.type === EVENT_TYPES.SIM_SWAP &&
-        prev.customer &&
-        prev.customer.id === customerId
-      ) {
-        const tsMs = new Date(prev.ts).getTime();
-        if (tsMs <= eventMs && (latestMs === null || tsMs > latestMs)) {
-          latestMs = tsMs;
-        }
-      }
-    }
-    return latestMs === null ? null : Math.floor((eventMs - latestMs) / 60000);
-  }
-
-  if (factName === 'f.mins_since_password_reset') {
-    let latestMs = null;
-    for (const prev of historyEvents) {
-      if (
-        prev.type === EVENT_TYPES.PASSWORD_RESET &&
-        prev.customer &&
-        prev.customer.id === customerId
-      ) {
-        const tsMs = new Date(prev.ts).getTime();
-        if (tsMs <= eventMs && (latestMs === null || tsMs > latestMs)) {
-          latestMs = tsMs;
-        }
-      }
-    }
-    return latestMs === null ? null : Math.floor((eventMs - latestMs) / 60000);
-  }
-
-  if (factName === 'f.mins_since_device_change') {
-    let latestMs = null;
-    for (const prev of historyEvents) {
-      if (
-        prev.type === EVENT_TYPES.DEVICE_CHANGE &&
-        prev.customer &&
-        prev.customer.id === customerId
-      ) {
-        const tsMs = new Date(prev.ts).getTime();
-        if (tsMs <= eventMs && (latestMs === null || tsMs > latestMs)) {
-          latestMs = tsMs;
-        }
-      }
-    }
-    return latestMs === null ? null : Math.floor((eventMs - latestMs) / 60000);
-  }
-
-  if (factName.startsWith('f.failed_logins_')) {
-    const windowMins = node.window_mins || Number(factName.replace(/^f\.failed_logins_(\d+)m$/, '$1'));
-    const minMs = eventMs - windowMins * 60000;
-    let count = 0;
-    for (const prev of historyEvents) {
-      if (
-        prev.type === EVENT_TYPES.LOGIN &&
-        prev.success === false &&
-        prev.customer &&
-        prev.customer.id === customerId
-      ) {
-        const tsMs = new Date(prev.ts).getTime();
-        if (tsMs >= minMs && tsMs <= eventMs) {
-          count += 1;
-        }
-      }
-    }
-    return count;
-  }
-
-  if (factName.startsWith('f.out_count_')) {
-    const windowMins = node.window_mins || Number(factName.replace(/^f\.out_count_(\d+)m$/, '$1'));
-    const allowedTypes = new Set(node.event_types || OUTGOING_PAYMENT_TYPES);
-    const minMs = eventMs - windowMins * 60000;
-    let count = 0;
-    for (const prev of historyEvents) {
-      if (
-        allowedTypes.has(prev.type) &&
-        prev.account_id === accountId &&
-        prev.decision !== DECISIONS.DECLINE
-      ) {
-        const tsMs = new Date(prev.ts).getTime();
-        if (tsMs >= minMs && tsMs <= eventMs) {
-          count += 1;
-        }
-      }
-    }
-    return count;
-  }
-
-  if (factName.startsWith('f.out_sum_')) {
-    const windowMins = node.window_mins || Number(factName.replace(/^f\.out_sum_(\d+)m$/, '$1'));
-    const allowedTypes = new Set(node.event_types || OUTGOING_PAYMENT_TYPES);
-    const minMs = eventMs - windowMins * 60000;
-    let sum = 0;
-    for (const prev of historyEvents) {
-      if (
-        allowedTypes.has(prev.type) &&
-        prev.account_id === accountId &&
-        prev.decision !== DECISIONS.DECLINE
-      ) {
-        const tsMs = new Date(prev.ts).getTime();
-        if (tsMs >= minMs && tsMs <= eventMs) {
-          sum += Number(prev.amount || 0);
-        }
-      }
-    }
-    return sum;
-  }
-
-  if (factName.startsWith('f.in_count_')) {
-    const windowMins = node.window_mins || Number(factName.replace(/^f\.in_count_(\d+)m$/, '$1'));
-    const minMs = eventMs - windowMins * 60000;
-    let count = 0;
-    for (const prev of historyEvents) {
-      if (
-        (prev.type === EVENT_TYPES.REMITTANCE_IN || prev.type === EVENT_TYPES.SALARY_CREDIT) &&
-        prev.account_id === accountId
-      ) {
-        const tsMs = new Date(prev.ts).getTime();
-        if (tsMs >= minMs && tsMs <= eventMs) {
-          count += 1;
-        }
-      }
-    }
-    return count;
-  }
-
-  if (factName === 'counterparty.is_new') {
-    if (!event.counterparty || !event.counterparty.account_id) {
-      return false;
-    }
-    if (event.counterparty.first_seen !== null && event.counterparty.first_seen !== undefined) {
-      return false;
-    }
-    const targetPayee = event.counterparty.account_id;
-    for (const prev of historyEvents) {
-      if (
-        prev.customer &&
-        prev.customer.id === customerId &&
-        prev.decision !== DECISIONS.DECLINE
-      ) {
-        if (prev.counterparty && prev.counterparty.account_id === targetPayee) {
-          return false;
-        }
-        if (prev.beneficiary && prev.beneficiary.account_id === targetPayee) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  if (factName === 'counterparty.is_fraudulent') {
-    if (!event.counterparty || !event.counterparty.account_id) {
-      return false;
-    }
-    return fraudulentPayees.has(event.counterparty.account_id);
-  }
-
-  if (factName === 'geo.outside_home') {
-    if (!event.geo || !event.customer || !event.customer.home_geo) {
-      return false;
-    }
-    return event.geo !== event.customer.home_geo;
-  }
-
-  return null;
 }
 
 function evaluateNode(node, context, factsOut) {
@@ -234,14 +52,19 @@ function evaluateNode(node, context, factsOut) {
 
   switch (node.type) {
     case 'FACT_COMPARE': {
-      const val = computeFact(node.fact, node, context);
+      const val = computeFact(node.fact, context);
       factsOut[node.fact] = val;
       return compareValues(val, node.op, node.value);
     }
     case 'FACT_EQ': {
-      const val = computeFact(node.fact, node, context);
+      const val = computeFact(node.fact, context);
       factsOut[node.fact] = val;
       return val === node.value;
+    }
+    case 'FACT_CONTAINS': {
+      const val = computeFact(node.fact, context);
+      factsOut[node.fact] = val;
+      return typeof val === 'string' && val.toLowerCase().includes(node.value);
     }
     case 'EVENT_TYPE':
       return context.event.type === node.value;
@@ -335,5 +158,4 @@ function evaluateRuleset(compiledRules, context) {
 
 module.exports = {
   evaluateRuleset,
-  minutesBetween,
 };

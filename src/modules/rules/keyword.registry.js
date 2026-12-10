@@ -1,4 +1,5 @@
 const { DECISIONS, REASON_CODES, EVENT_TYPES } = require('../../utils/constants');
+const { HISTORICAL_FEATURE_DEFS } = require('../decisions/facts.engine');
 
 const DECISION_PATTERNS = [
   { pattern: /\b(decline|reject|block)\b/i, decision: DECISIONS.DECLINE },
@@ -46,7 +47,7 @@ const EVENT_NOUN_MAP = {
   'card transactions': EVENT_TYPES.CARD_TXN,
   'bill payment': EVENT_TYPES.BILL_PAY,
   'bill payments': EVENT_TYPES.BILL_PAY,
-  'remittance': EVENT_TYPES.REMITTANCE_IN,
+  remittance: EVENT_TYPES.REMITTANCE_IN,
   'incoming remittance': EVENT_TYPES.REMITTANCE_IN,
   'salary credit': EVENT_TYPES.SALARY_CREDIT,
   login: EVENT_TYPES.LOGIN,
@@ -73,6 +74,77 @@ const OUTGOING_PAYMENT_TYPES = [
   EVENT_TYPES.BILL_PAY,
 ];
 
+const BUILT_IN_FACT_KEYS = Object.freeze([
+  'account.balance',
+  'txn.hour',
+  'txn.geo_is_home',
+  'txn.amount_pct_of_monthly_avg',
+  'counterparty.is_new',
+  'counterparty.first_seen_days',
+  'counterparty.confirmed_fraud',
+  'counterparty.mins_since_beneficiary_add',
+]);
+
+const HISTORICAL_FEATURE_KEYS = Object.freeze(Object.keys(HISTORICAL_FEATURE_DEFS));
+
+const EVENT_FIELD_PATHS = Object.freeze([
+  'session_id',
+  'seq',
+  'type',
+  'ts',
+  'received_at',
+  'account_id',
+  'amount',
+  'rail',
+  'device_id',
+  'old_device_id',
+  'new_device_id',
+  'geo',
+  'memo',
+  'card_id',
+  'entry_mode',
+  'agent_id',
+  'biller_category',
+  'method',
+  'source_country',
+  'source',
+  'success',
+  'ref_seq',
+  'verdict',
+  'customer.id',
+  'customer.segment',
+  'customer.age_band',
+  'customer.account_age_days',
+  'customer.last_active_days',
+  'customer.avg_monthly_out',
+  'customer.home_geo',
+  'counterparty.account_id',
+  'counterparty.bank',
+  'counterparty.name',
+  'counterparty.first_seen',
+  'beneficiary.account_id',
+  'beneficiary.bank',
+  'beneficiary.name',
+  'merchant.id',
+  'merchant.category',
+  'merchant.country',
+]);
+
+const ALL_KNOWN_KEYWORDS = new Set([
+  ...BUILT_IN_FACT_KEYS,
+  ...HISTORICAL_FEATURE_KEYS,
+  ...EVENT_FIELD_PATHS,
+]);
+
+function isKnownKeyword(keyword) {
+  if (typeof keyword !== 'string' || !keyword) return false;
+  if (ALL_KNOWN_KEYWORDS.has(keyword)) return true;
+  if (keyword.startsWith('event.') && keyword.length > 'event.'.length) {
+    return /^[a-zA-Z_][a-zA-Z0-9_.]*$/.test(keyword.slice('event.'.length));
+  }
+  return false;
+}
+
 function parseEventTypeList(text) {
   if (!text) return [...OUTGOING_PAYMENT_TYPES];
   const normalized = text.toLowerCase();
@@ -96,5 +168,10 @@ module.exports = {
   EVENT_NOUN_MAP,
   SEGMENT_MAP,
   OUTGOING_PAYMENT_TYPES,
+  BUILT_IN_FACT_KEYS,
+  HISTORICAL_FEATURE_KEYS,
+  EVENT_FIELD_PATHS,
+  ALL_KNOWN_KEYWORDS,
+  isKnownKeyword,
   parseEventTypeList,
 };

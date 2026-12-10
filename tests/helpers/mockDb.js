@@ -342,7 +342,8 @@ function createMockDb() {
           (e) =>
             e.session_id === params[0] &&
             e.seq < params[1] &&
-            e.processing_status === 'PROCESSED'
+            e.processing_status === 'PROCESSED' &&
+            (e.http_status === null || e.http_status === undefined || e.http_status === 200)
         )
         .sort((a, b) => a.seq - b.seq)
         .map((e) => ({ payload: clone(e.payload), response: clone(e.response) }));

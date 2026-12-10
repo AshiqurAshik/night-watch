@@ -493,4 +493,75 @@ describe('POST /decide — Part 2 integration suite', () => {
     expect(r7.status).toBe(deliveries[6].status);
     expect(r7.body).toEqual(deliveries[6].body);
   });
+
+  test('Part 3: RULES_UPDATE preserves history, excludes duplicates/invalid events, and isolates sessions', async () => {
+    await request(app).post('/decide').send(makeSessionStart('S-P3-A'));
+    await request(app).post('/decide').send(makeSessionStart('S-P3-B'));
+
+    // Event in session B must not leak into session A history
+    await request(app).post('/decide').send({
+      session_id: 'S-P3-B',
+      seq: 2,
+      type: 'BENEFICIARY_ADD',
+      ts: '2026-12-10T22:35:00+06:00',
+      received_at: '2026-12-10T22:35:00+06:00',
+      customer: makeCustomer(),
+      beneficiary: { account_id: 'X-900', bank: 'BRAC', name: 'Test Payee' },
+    });
+
+    // Session A: seq 2 BENEFICIARY_ADD, seq 3 valid TRANSFER, duplicate seq 3 replay, invalid seq 4
+    await request(app).post('/decide').send({
+      session_id: 'S-P3-A',
+      seq: 2,
+      type: 'BENEFICIARY_ADD',
+      ts: '2026-12-10T22:40:00+06:00',
+      received_at: '2026-12-10T22:40:00+06:00',
+      customer: makeCustomer(),
+      beneficiary: { account_id: 'X-900', bank: 'BRAC', name: 'Test Payee' },
+    });
+
+    const tx3 = makeTransfer('S-P3-A', 3, '2026-12-10T22:45:00+06:00', { amount: 2000 });
+    await request(app).post('/decide').send(tx3);
+    await request(app).post('/decide').send(tx3); // duplicate replay must not double-count
+    await request(app).post('/decide').send({ session_id: 'S-P3-A', seq: 4, type: 'BAD_TYPE' }); // invalid 400
+
+    // seq 4: RULES_UPDATE referencing built-in facts and historical features
+    const ruRes = await request(app).post('/decide').send({
+      session_id: 'S-P3-A',
+      seq: 4,
+      type: 'RULES_UPDATE',
+      ts: '2026-12-10T22:50:00+06:00',
+      received_at: '2026-12-10T22:50:00+06:00',
+      rules: {
+        version: 'R-P3',
+        default: { decision: 'APPROVE', reason: 'NONE' },
+        rules: [
+          {
+            id: 'R-P3-HIST',
+            priority: 10,
+            enabled: true,
+            text: 'If f.out_count_30m >= 1 and counterparty.mins_since_beneficiary_add <= 30 and account.balance >= 50000 and txn.geo_is_home is false, then hold it for the analysts as social engineering scam.',
+          },
+        ],
+      },
+    });
+    expect(ruRes.status).toBe(200);
+
+    // seq 5: TRANSFER after RULES_UPDATE sees seq 2 BENEFICIARY_ADD and seq 3 TRANSFER (not duplicate)
+    const tx5 = makeTransfer('S-P3-A', 5, '2026-12-10T23:00:00+06:00', {
+      amount: 3000,
+      geo: 'Sylhet',
+    });
+    const res5 = await request(app).post('/decide').send(tx5);
+    expect(res5.status).toBe(200);
+    expect(res5.body.decision).toBe('HOLD');
+    expect(res5.body.reason_codes).toEqual(['SOCIAL_ENGINEERING_SCAM']);
+    expect(res5.body.matched_rules).toEqual(['R-P3-HIST']);
+    expect(res5.body.facts).toEqual({
+      'f.out_count_30m': 1,
+      'counterparty.mins_since_beneficiary_add': 20,
+      'account.balance': 98000,
+      'txn.geo_is_home': false,
+    });
+  });
 });

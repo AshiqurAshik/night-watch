@@ -6,6 +6,7 @@ const {
   CONTINUE_PATTERNS,
   EVENT_NOUN_MAP,
   SEGMENT_MAP,
+  isKnownKeyword,
   parseEventTypeList,
 } = require('./keyword.registry');
 const { EVENT_TYPES } = require('../../utils/constants');
@@ -139,7 +140,7 @@ function parseAtomicPredicate(rawClause) {
   if (m) {
     return {
       type: 'FACT_COMPARE',
-      fact: 'f.mins_since_password_reset',
+      fact: 'f.mins_since_reset',
       op: '<=',
       value: Number(m[1] || m[2]),
     };
@@ -166,7 +167,7 @@ function parseAtomicPredicate(rawClause) {
     const windowMins = Number(m[2]);
     return {
       type: 'FACT_COMPARE',
-      fact: `f.failed_logins_${windowMins}m`,
+      fact: windowMins === 25 ? 'f.failed_25m' : `f.failed_logins_${windowMins}m`,
       op: '>=',
       value: Number(m[1]),
       window_mins: windowMins,
@@ -179,7 +180,7 @@ function parseAtomicPredicate(rawClause) {
     const windowMins = Number(m[2]);
     return {
       type: 'FACT_COMPARE',
-      fact: `f.failed_logins_${windowMins}m`,
+      fact: windowMins === 25 ? 'f.failed_25m' : `f.failed_logins_${windowMins}m`,
       op: '>=',
       value: Number(m[1]),
       window_mins: windowMins,
@@ -194,7 +195,7 @@ function parseAtomicPredicate(rawClause) {
     const windowMins = Number(m[3]);
     return {
       type: 'FACT_COMPARE',
-      fact: `f.out_count_${windowMins}m`,
+      fact: windowMins === 60 ? 'f.out_cnt_60m' : `f.out_count_${windowMins}m`,
       op: '>=',
       value: Number(m[1]),
       window_mins: windowMins,
@@ -254,7 +255,35 @@ function parseAtomicPredicate(rawClause) {
 
   // 10. Fraudulent payee
   if (/\bfraudulent\s+(?:payee|counterparty|account)\b/i.test(clause)) {
-    return { type: 'FACT_EQ', fact: 'counterparty.is_fraudulent', value: true };
+    return { type: 'FACT_EQ', fact: 'counterparty.confirmed_fraud', value: true };
+  }
+
+  // 10b. Direct keyword comparison (e.g., "f.card_30m >= 3", "txn.geo_is_home is false", "account.balance < 1000")
+  m = clause.match(
+    /^([a-z][a-z0-9_.]*)\s*(<=|>=|==|!=|<|>|\bis\s+not\b|\bis\b|\bcontains\b)\s*(.+)$/i
+  );
+  if (m && isKnownKeyword(m[1])) {
+    const fact = m[1];
+    const rawOp = m[2].toLowerCase().replace(/\s+/g, ' ');
+    let rawVal = m[3].trim().replace(/^["']|["']$/g, '');
+
+    if (rawOp === 'contains') {
+      return { type: 'FACT_CONTAINS', fact, value: rawVal.toLowerCase() };
+    }
+
+    let parsedVal = rawVal;
+    if (rawVal === 'true') parsedVal = true;
+    else if (rawVal === 'false') parsedVal = false;
+    else if (rawVal === 'null') parsedVal = null;
+    else if (/^-?\d+(?:\.\d+)?$/.test(rawVal)) parsedVal = Number(rawVal);
+
+    if (rawOp === 'is' || rawOp === '==') {
+      return { type: 'FACT_EQ', fact, value: parsedVal };
+    }
+    if (rawOp === 'is not' || rawOp === '!=') {
+      return { op: 'NOT', child: { type: 'FACT_EQ', fact, value: parsedVal } };
+    }
+    return { type: 'FACT_COMPARE', fact, op: rawOp, value: parsedVal };
   }
 
   // 11. Event type check ("it's a transfer", "it's a card payment", etc.)
@@ -332,7 +361,7 @@ function parseAtomicPredicate(rawClause) {
 
   // 16. Foreign / outside home geo
   if (/\b(?:outside\s+(?:the\s+)?home\s+geo|not\s+(?:in\s+)?(?:their|the\s+customer'?s)\s+home\s+geo|different\s+geo)\b/i.test(clause)) {
-    return { type: 'FACT_EQ', fact: 'geo.outside_home', value: true };
+    return { type: 'FACT_EQ', fact: 'txn.geo_is_home', value: false };
   }
 
   // 17. Entry mode / rail / memo

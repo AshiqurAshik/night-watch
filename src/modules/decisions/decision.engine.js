@@ -29,7 +29,10 @@ async function loadHistoryEvents(client, sessionId, beforeSeq) {
   const result = await client.query(
     `SELECT payload, response
      FROM events
-     WHERE session_id = $1 AND seq < $2 AND processing_status = 'PROCESSED'
+     WHERE session_id = $1
+       AND seq < $2
+       AND processing_status = 'PROCESSED'
+       AND (http_status IS NULL OR http_status = 200)
      ORDER BY seq ASC`,
     [sessionId, beforeSeq]
   );
