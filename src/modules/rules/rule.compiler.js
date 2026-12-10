@@ -1,6 +1,12 @@
 const { parseRuleText } = require('./rule.parser');
 const { validateRulesetStructure, validateCompiledRuleAst } = require('./rule.validator');
 
+function compareCodePointAsc(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 function compileRuleset(rawRules) {
   const structureErrors = validateRulesetStructure(rawRules);
   if (structureErrors.length > 0) {
@@ -33,13 +39,14 @@ function compileRuleset(rawRules) {
       id: rule.id,
       priority: rule.priority,
       enabled: rule.enabled,
+      when: parsed.ast.when,
+      then: {
+        decision: parsed.ast.then.decision,
+        reason: parsed.ast.then.reason,
+        freeze: parsed.ast.then.freeze,
+      },
+      stop: parsed.ast.stop,
       text: rule.text,
-      decision: parsed.ast.decision,
-      reason_code: parsed.ast.reason_code,
-      actions: parsed.ast.actions,
-      stop_on_match: parsed.ast.stop_on_match,
-      condition: parsed.ast.condition,
-      _order: i,
     });
   }
 
@@ -55,10 +62,8 @@ function compileRuleset(rawRules) {
     if (a.priority !== b.priority) {
       return a.priority - b.priority;
     }
-    return a._order - b._order;
+    return compareCodePointAsc(a.id, b.id);
   });
-
-  const cleanRules = compiled.map(({ _order, ...rest }) => rest);
 
   return {
     success: true,
@@ -68,7 +73,7 @@ function compileRuleset(rawRules) {
         decision: rawRules.default.decision,
         reason: rawRules.default.reason,
       },
-      rules: cleanRules,
+      rules: compiled,
     },
     errors: [],
   };
@@ -76,4 +81,5 @@ function compileRuleset(rawRules) {
 
 module.exports = {
   compileRuleset,
+  compareCodePointAsc,
 };

@@ -1,127 +1,150 @@
-const { DECISIONS } = require('../../utils/constants');
+const { DECISIONS, REASON_CODES } = require('../../utils/constants');
 const { computeFact } = require('../decisions/facts.engine');
+const { BUILT_IN_FACT_KEYS, HISTORICAL_FEATURE_KEYS } = require('./keyword.registry');
 
-const DECISION_SEVERITY = {
-  [DECISIONS.APPROVE]: 1,
-  [DECISIONS.HOLD]: 2,
-  [DECISIONS.DECLINE]: 3,
-};
+const TRACKED_FACT_KEYS = new Set([...BUILT_IN_FACT_KEYS, ...HISTORICAL_FEATURE_KEYS]);
 
-function compareValues(actual, op, expected) {
-  if (actual === null || actual === undefined) return false;
+function compareCodePointAsc(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function isMissingValue(val) {
+  return val === null || val === undefined;
+}
+
+function isFiniteNumber(val) {
+  return typeof val === 'number' && Number.isFinite(val);
+}
+
+function normalizeNfcLower(str) {
+  return str.normalize('NFC').toLowerCase();
+}
+
+function evaluateOperator(actual, op, expected) {
+  if (op === 'is_missing') {
+    return isMissingValue(actual);
+  }
+
+  // Missing/null facts return false for every operator except is_missing (including neq & not_in)
+  if (isMissingValue(actual)) {
+    return false;
+  }
+
   switch (op) {
-    case '<=':
-      return actual <= expected;
-    case '<':
-      return actual < expected;
-    case '>=':
-      return actual >= expected;
-    case '>':
-      return actual > expected;
-    case '==':
+    case 'eq':
       return actual === expected;
+
+    case 'neq':
+      return actual !== expected;
+
+    case 'gt':
+      return isFiniteNumber(actual) && isFiniteNumber(expected) && actual > expected;
+
+    case 'gte':
+      return isFiniteNumber(actual) && isFiniteNumber(expected) && actual >= expected;
+
+    case 'lt':
+      return isFiniteNumber(actual) && isFiniteNumber(expected) && actual < expected;
+
+    case 'lte':
+      return isFiniteNumber(actual) && isFiniteNumber(expected) && actual <= expected;
+
+    case 'in':
+      return Array.isArray(expected) && expected.some((item) => actual === item);
+
+    case 'not_in':
+      return Array.isArray(expected) && !expected.some((item) => actual === item);
+
+    case 'contains_any': {
+      if (typeof actual !== 'string' || !Array.isArray(expected)) {
+        return false;
+      }
+      const haystack = normalizeNfcLower(actual);
+      return expected.some(
+        (needle) => typeof needle === 'string' && haystack.includes(normalizeNfcLower(needle))
+      );
+    }
+
     default:
       return false;
   }
 }
 
-function evaluateNode(node, context, factsOut) {
-  if (!node) return false;
+function evaluateCondition(node, context, factsOut) {
+  if (!node || typeof node !== 'object') return false;
 
-  if (node.op === 'AND') {
+  if (Object.prototype.hasOwnProperty.call(node, 'all')) {
+    const items = Array.isArray(node.all) ? node.all : [];
+    if (items.length === 0) return true;
     let allTrue = true;
-    for (const child of node.children) {
-      const childResult = evaluateNode(child, context, factsOut);
-      if (!childResult) allTrue = false;
+    for (const child of items) {
+      if (!evaluateCondition(child, context, factsOut)) {
+        allTrue = false;
+      }
     }
     return allTrue;
   }
 
-  if (node.op === 'OR') {
+  if (Object.prototype.hasOwnProperty.call(node, 'any')) {
+    const items = Array.isArray(node.any) ? node.any : [];
+    if (items.length === 0) return false;
     let anyTrue = false;
-    for (const child of node.children) {
-      const childResult = evaluateNode(child, context, factsOut);
-      if (childResult) anyTrue = true;
+    for (const child of items) {
+      if (evaluateCondition(child, context, factsOut)) {
+        anyTrue = true;
+      }
     }
     return anyTrue;
   }
 
-  if (node.op === 'NOT') {
-    return !evaluateNode(node.child, context, factsOut);
+  if (Object.prototype.hasOwnProperty.call(node, 'not')) {
+    return !evaluateCondition(node.not, context, factsOut);
   }
 
-  switch (node.type) {
-    case 'FACT_COMPARE': {
-      const val = computeFact(node.fact, context);
-      factsOut[node.fact] = val;
-      return compareValues(val, node.op, node.value);
-    }
-    case 'FACT_EQ': {
-      const val = computeFact(node.fact, context);
-      factsOut[node.fact] = val;
-      return val === node.value;
-    }
-    case 'FACT_CONTAINS': {
-      const val = computeFact(node.fact, context);
-      factsOut[node.fact] = val;
-      return typeof val === 'string' && val.toLowerCase().includes(node.value);
-    }
-    case 'EVENT_TYPE':
-      return context.event.type === node.value;
-    case 'AMOUNT_COMPARE':
-      return compareValues(context.event.amount, node.op, node.value);
-    case 'CUSTOMER_EQ':
-      return Boolean(context.event.customer && context.event.customer[node.field] === node.value);
-    case 'CUSTOMER_COMPARE':
-      return Boolean(
-        context.event.customer &&
-          compareValues(context.event.customer[node.field], node.op, node.value)
-      );
-    case 'EVENT_FIELD_EQ':
-      return context.event[node.field] === node.value;
-    case 'MEMO_CONTAINS':
-      return (
-        typeof context.event.memo === 'string' &&
-        context.event.memo.toLowerCase().includes(node.value)
-      );
-    case 'ACCOUNT_FROZEN':
-      return Boolean(context.account && context.account.is_frozen) === node.value;
-    default:
-      return false;
+  const val = computeFact(node.fact, context);
+  if (typeof node.fact === 'string' && TRACKED_FACT_KEYS.has(node.fact)) {
+    factsOut[node.fact] = val;
   }
+
+  return evaluateOperator(val, node.op, node.value);
 }
 
 function evaluateRuleset(compiledRules, context) {
   const facts = {};
   const matchedRules = [];
   const reasonCodes = [];
-  const actions = [];
   let chosenDecision = null;
+  let shouldFreeze = false;
 
-  const rules = (compiledRules && compiledRules.rules) || [];
+  const rawRules = (compiledRules && compiledRules.rules) || [];
+  const rules = [...rawRules].sort((a, b) => {
+    if (a.priority !== b.priority) {
+      return a.priority - b.priority;
+    }
+    return compareCodePointAsc(a.id, b.id);
+  });
+
   for (const rule of rules) {
     if (!rule.enabled) continue;
 
-    const matched = evaluateNode(rule.condition, context, facts);
+    const matched = evaluateCondition(rule.when, context, facts);
     if (matched) {
       matchedRules.push(rule.id);
-      if (rule.reason_code && !reasonCodes.includes(rule.reason_code)) {
-        reasonCodes.push(rule.reason_code);
-      }
-      for (const action of rule.actions || []) {
-        if (!actions.includes(action)) {
-          actions.push(action);
-        }
+
+      const outcome = rule.then || {};
+      chosenDecision = outcome.decision;
+
+      if (outcome.reason && !reasonCodes.includes(outcome.reason)) {
+        reasonCodes.push(outcome.reason);
       }
 
-      if (
-        chosenDecision === null ||
-        (DECISION_SEVERITY[rule.decision] || 0) > (DECISION_SEVERITY[chosenDecision] || 0)
-      ) {
-        chosenDecision = rule.decision;
+      if (outcome.decision === DECISIONS.DECLINE && outcome.freeze === true) {
+        shouldFreeze = true;
       }
 
-      if (rule.stop_on_match) {
+      if (rule.stop === true) {
         break;
       }
     }
@@ -130,7 +153,7 @@ function evaluateRuleset(compiledRules, context) {
   if (matchedRules.length === 0) {
     const def = (compiledRules && compiledRules.default) || {
       decision: DECISIONS.APPROVE,
-      reason: 'NONE',
+      reason: REASON_CODES.NONE,
     };
     return {
       decision: def.decision,
@@ -141,6 +164,8 @@ function evaluateRuleset(compiledRules, context) {
       explanation: `${def.decision} by default (${def.reason}).`,
     };
   }
+
+  const actions = chosenDecision === DECISIONS.DECLINE && shouldFreeze ? ['FREEZE'] : [];
 
   const factSummary = Object.entries(facts)
     .map(([k, v]) => `${k}=${v}`)
@@ -157,5 +182,8 @@ function evaluateRuleset(compiledRules, context) {
 }
 
 module.exports = {
+  evaluateOperator,
+  evaluateCondition,
   evaluateRuleset,
+  compareCodePointAsc,
 };

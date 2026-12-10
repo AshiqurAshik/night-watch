@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: night-watch
+    runtime: node
+    plan: starter
+    buildCommand: npm ci --only=production
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false

@@ -360,16 +360,18 @@ function createMockDb() {
     // HOLDS
     if (q.startsWith('SELECT COUNT(*)::int AS cnt FROM holds h')) {
       const [sessionId, eventTs] = params;
-      const targetMs = new Date(eventTs).getTime();
-      const minMs = targetMs - 3600000;
+      const toDhakaHourKey = (ts) => {
+        const d = new Date(new Date(ts).getTime() + 6 * 3600 * 1000);
+        return `${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}-${d.getUTCHours()}`;
+      };
+      const targetHour = toDhakaHourKey(eventTs);
       const cnt = targetState.holds.filter((h) => {
         if (h.session_id !== sessionId) return false;
         const ev = targetState.events.find(
           (e) => e.session_id === sessionId && e.seq === h.ref_seq
         );
         if (!ev || !ev.event_ts) return false;
-        const ms = new Date(ev.event_ts).getTime();
-        return ms >= minMs && ms <= targetMs;
+        return toDhakaHourKey(ev.event_ts) === targetHour;
       }).length;
       return { rows: [{ cnt }], rowCount: 1 };
     }

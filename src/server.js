@@ -7,6 +7,10 @@ const server = app.listen(env.PORT, () => {
   console.log(`Night Watch server running on port ${env.PORT}`);
 });
 
+// Keep-alive timeouts tuned above cloud reverse-proxy defaults (60s) for 48h stability
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
 async function shutdown(signal) {
   console.log(`${signal} received. Shutting down...`);
   eventSequencer.clearAllTimers();

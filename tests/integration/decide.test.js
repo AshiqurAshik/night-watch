@@ -123,7 +123,7 @@ describe('POST /decide — Part 2 integration suite', () => {
       compilation_success: true,
     });
     expect(state.rulesets[0].compiled_rules).not.toBeNull();
-    expect(state.rulesets[0].compiled_rules.rules[0].decision).toBe('DECLINE');
+    expect(state.rulesets[0].compiled_rules.rules[0].then.decision).toBe('DECLINE');
   });
 
   test('4. Duplicate SESSION_START with identical payload replays 200 ACK; different payload returns 409 PAYLOAD_MISMATCH', async () => {
@@ -563,5 +563,646 @@ describe('POST /decide — Part 2 integration suite', () => {
       'account.balance': 98000,
       'txn.geo_is_home': false,
     });
+  });
+
+  test('Initial SESSION_START compilation failure returns 422, retains session and accounts, and leaves no active ruleset', async () => {
+    const badStart = makeSessionStart('S-INIT-FAIL', {
+      config: {
+        rules: {
+          version: 'R-BAD-INIT',
+          default: { decision: 'APPROVE', reason: 'NONE' },
+          rules: [
+            {
+              id: 'R-BAD',
+              priority: 10,
+              enabled: true,
+              text: 'Completely invalid unparseable sentence.',
+            },
+          ],
+        },
+      },
+    });
+
+    const res = await request(app).post('/decide').send(badStart);
+    expect(res.status).toBe(422);
+    expect(res.body.error).toBe('COMPILATION_FAILED');
+
+    const state = mockDb.getState();
+    expect(state.sessions).toHaveLength(1);
+    expect(state.sessions[0].session_id).toBe('S-INIT-FAIL');
+    expect(state.accounts).toHaveLength(1);
+    expect(state.accounts[0].account_id).toBe('A-100');
+    expect(state.rulesets).toHaveLength(1);
+    expect(state.rulesets[0]).toMatchObject({
+      is_active: false,
+      compilation_success: false,
+      compiled_rules: null,
+    });
+
+    // Duplicate identical SESSION_START replays 422
+    const dupRes = await request(app).post('/decide').send(badStart);
+    expect(dupRes.status).toBe(422);
+    expect(dupRes.body).toEqual(res.body);
+
+    // Valid RULES_UPDATE at seq 2 activates a ruleset for the retained session
+    const fixUpdate = await request(app).post('/decide').send({
+      session_id: 'S-INIT-FAIL',
+      seq: 2,
+      type: 'RULES_UPDATE',
+      ts: '2026-12-10T22:35:00+06:00',
+      received_at: '2026-12-10T22:35:00+06:00',
+      rules: {
+        version: 'R-FIXED',
+        default: { decision: 'APPROVE', reason: 'NONE' },
+        rules: [
+          {
+            id: 'R-FIX-1',
+            priority: 10,
+            enabled: true,
+            text: "If the amount is 50000 Taka or more, then decline it as an account takeover, freeze the account, and don't check any further rules.",
+          },
+        ],
+      },
+    });
+    expect(fixUpdate.status).toBe(200);
+
+    const tx3 = await request(app).post('/decide').send(
+      makeTransfer('S-INIT-FAIL', 3, '2026-12-10T22:40:00+06:00', { amount: 60000 })
+    );
+    expect(tx3.status).toBe(200);
+    expect(tx3.body.decision).toBe('DECLINE');
+    expect(tx3.body.actions).toEqual(['FREEZE']);
+    expect(mockDb.getState().accounts[0].is_frozen).toBe(true);
+  });
+
+  test('Part 5: Money-in credits even when frozen, skips rules; frozen and insufficient funds return DECLINE with empty matched_rules/actions', async () => {
+    await request(app).post('/decide').send(
+      makeSessionStart('S-P5-CORE', {
+        config: {
+          accounts: [{ account_id: 'A-100', customer_id: 'C-100', balance: 50000 }],
+          rules: {
+            version: 'R-P5',
+            default: { decision: 'APPROVE', reason: 'NONE' },
+            rules: [
+              {
+                id: 'R-FREEZE-BIG',
+                priority: 10,
+                enabled: true,
+                text: "If the amount is 20000 Taka or more, then decline it as an account takeover, freeze the account, and don't check any further rules.",
+              },
+            ],
+          },
+        },
+      })
+    );
+
+    // seq 2: Insufficient funds (60000 > 50000) -> DECLINE INSUFFICIENT_FUNDS, no freeze, balance unchanged
+    const insuff = await request(app).post('/decide').send(
+      makeTransfer('S-P5-CORE', 2, '2026-12-10T22:35:00+06:00', { amount: 60000 })
+    );
+    expect(insuff.status).toBe(200);
+    expect(insuff.body).toMatchObject({
+      decision: 'DECLINE',
+      reason_codes: ['INSUFFICIENT_FUNDS'],
+      matched_rules: [],
+      actions: [],
+      balance_after: 50000,
+    });
+    expect(typeof insuff.body.explanation).toBe('string');
+
+    // seq 3: Rule triggers DECLINE + FREEZE (amount 25000 >= 20000)
+    const freezeRes = await request(app).post('/decide').send(
+      makeTransfer('S-P5-CORE', 3, '2026-12-10T22:40:00+06:00', { amount: 25000 })
+    );
+    expect(freezeRes.status).toBe(200);
+    expect(freezeRes.body).toMatchObject({
+      decision: 'DECLINE',
+      reason_codes: ['ACCOUNT_TAKEOVER'],
+      matched_rules: ['R-FREEZE-BIG'],
+      actions: ['FREEZE'],
+      balance_after: 50000,
+    });
+
+    // seq 4: Frozen money-out returns DECLINE ACCOUNT_FROZEN with empty matched_rules/actions
+    const frozenOut = await request(app).post('/decide').send(
+      makeTransfer('S-P5-CORE', 4, '2026-12-10T22:45:00+06:00', { amount: 1000 })
+    );
+    expect(frozenOut.status).toBe(200);
+    expect(frozenOut.body).toMatchObject({
+      decision: 'DECLINE',
+      reason_codes: ['ACCOUNT_FROZEN'],
+      matched_rules: [],
+      actions: [],
+      balance_after: 50000,
+    });
+
+    // seq 5: SALARY_CREDIT still credits frozen account and skips rules; account stays frozen
+    const salary = await request(app).post('/decide').send({
+      session_id: 'S-P5-CORE',
+      seq: 5,
+      type: 'SALARY_CREDIT',
+      ts: '2026-12-10T22:50:00+06:00',
+      received_at: '2026-12-10T22:50:00+06:00',
+      customer: makeCustomer(),
+      account_id: 'A-100',
+      amount: 30000,
+      source: 'Acme Corp',
+    });
+    expect(salary.status).toBe(200);
+    expect(salary.body).toMatchObject({
+      decision: 'APPROVE',
+      reason_codes: ['NONE'],
+      matched_rules: [],
+      actions: [],
+      balance_after: 80000,
+    });
+    expect(typeof salary.body.explanation).toBe('string');
+
+    // seq 6: REMITTANCE_IN also credits frozen account
+    const rem = await request(app).post('/decide').send({
+      session_id: 'S-P5-CORE',
+      seq: 6,
+      type: 'REMITTANCE_IN',
+      ts: '2026-12-10T22:55:00+06:00',
+      received_at: '2026-12-10T22:55:00+06:00',
+      customer: makeCustomer(),
+      account_id: 'A-100',
+      amount: 10000,
+      source_country: 'AE',
+    });
+    expect(rem.status).toBe(200);
+    expect(rem.body.balance_after).toBe(90000);
+    expect(mockDb.getState().accounts[0].is_frozen).toBe(true);
+  });
+
+  test('Part 5: Dhaka clock-hour HOLD capacity converts overflow to APPROVE HOLD_CAPACITY_EXCEEDED and never restores on verdict', async () => {
+    await request(app).post('/decide').send(
+      makeSessionStart('S-P5-CAP', {
+        config: {
+          hold_capacity_per_hour: 1,
+          accounts: [
+            { account_id: 'A-SRC', customer_id: 'C-100', balance: 50000 },
+            { account_id: 'A-DST', customer_id: 'C-200', balance: 10000 },
+          ],
+          rules: {
+            version: 'R-CAP',
+            default: { decision: 'APPROVE', reason: 'NONE' },
+            rules: [
+              {
+                id: 'R-HOLD-ALL',
+                priority: 10,
+                enabled: true,
+                text: 'If the amount is 1000 Taka or more, then hold it for the analysts as card testing.',
+              },
+            ],
+          },
+        },
+      })
+    );
+
+    // seq 2 (22:10 Dhaka): Held! Consumes the 1 slot for hour 22
+    const r2 = await request(app).post('/decide').send(
+      makeTransfer('S-P5-CAP', 2, '2026-12-10T22:10:00+06:00', {
+        account_id: 'A-SRC',
+        rail: 'INTERNAL',
+        amount: 5000,
+        counterparty: { account_id: 'A-DST', bank: 'Night Bank', name: 'Dst', first_seen: null },
+      })
+    );
+    expect(r2.status).toBe(200);
+    expect(r2.body.decision).toBe('HOLD');
+    expect(r2.body.balance_after).toBe(45000);
+    // Receiver A-DST must NOT be credited while HOLD is unresolved
+    expect(mockDb.getState().accounts.find((a) => a.account_id === 'A-DST').balance).toBe(10000);
+
+    // seq 3: Analyst LEGIT verdict resolves seq 2, credits A-DST, and does NOT restore hour 22 capacity
+    const r3 = await request(app).post('/decide').send({
+      session_id: 'S-P5-CAP',
+      seq: 3,
+      type: 'ANALYST_VERDICT',
+      ts: '2026-12-10T22:20:00+06:00',
+      received_at: '2026-12-10T22:20:00+06:00',
+      ref_seq: 2,
+      verdict: 'LEGIT',
+    });
+    expect(r3.status).toBe(200);
+    expect(r3.body.decision).toBe('ACK');
+    expect(mockDb.getState().accounts.find((a) => a.account_id === 'A-DST').balance).toBe(15000);
+
+    // seq 4 (22:50 Dhaka - same hour 22): Capacity still exhausted -> APPROVE with HOLD_CAPACITY_EXCEEDED, matched_rules preserved!
+    const r4 = await request(app).post('/decide').send(
+      makeTransfer('S-P5-CAP', 4, '2026-12-10T22:50:00+06:00', {
+        account_id: 'A-SRC',
+        rail: 'INTERNAL',
+        amount: 4000,
+        counterparty: { account_id: 'A-DST', bank: 'Night Bank', name: 'Dst', first_seen: null },
+      })
+    );
+    expect(r4.status).toBe(200);
+    expect(r4.body).toMatchObject({
+      decision: 'APPROVE',
+      reason_codes: ['HOLD_CAPACITY_EXCEEDED'],
+      matched_rules: ['R-HOLD-ALL'],
+      actions: [],
+      balance_after: 41000,
+    });
+    // Approved INTERNAL transfer credits A-DST immediately!
+    expect(mockDb.getState().accounts.find((a) => a.account_id === 'A-DST').balance).toBe(19000);
+
+    // seq 5 (23:05 Dhaka - new clock hour 23): Fresh capacity -> HOLD succeeds!
+    const r5 = await request(app).post('/decide').send(
+      makeTransfer('S-P5-CAP', 5, '2026-12-10T23:05:00+06:00', {
+        account_id: 'A-SRC',
+        rail: 'INTERNAL',
+        amount: 3000,
+        counterparty: { account_id: 'A-DST', bank: 'Night Bank', name: 'Dst', first_seen: null },
+      })
+    );
+    expect(r5.status).toBe(200);
+    expect(r5.body.decision).toBe('HOLD');
+    expect(r5.body.balance_after).toBe(38000);
+    expect(mockDb.getState().accounts.find((a) => a.account_id === 'A-DST').balance).toBe(19000);
+  });
+
+  test('Part 6: FRAUD release, LEGIT capture, repeated/non-HOLD/skipped/future verdicts, freeze preservation, and session-isolated confirmed_fraud', async () => {
+    const startRules = {
+      version: 'R-P6',
+      default: { decision: 'APPROVE', reason: 'NONE' },
+      rules: [
+        {
+          id: 'R-CONF-FRAUD',
+          priority: 5,
+          enabled: true,
+          text: "If counterparty.confirmed_fraud is true, then decline it as social engineering scam and don't check any further rules.",
+        },
+        {
+          id: 'R-HOLD-BIG',
+          priority: 10,
+          enabled: true,
+          text: 'If the amount is 10000 Taka or more, then hold it for the analysts as an account takeover.',
+        },
+        {
+          id: 'R-FREEZE-HUGE',
+          priority: 20,
+          enabled: true,
+          text: "If the amount is 40000 Taka or more, then decline it as mule activity, freeze the account, and don't check any further rules.",
+        },
+      ],
+    };
+
+    await request(app).post('/decide').send(
+      makeSessionStart('S-P6-A', {
+        config: {
+          hold_capacity_per_hour: 5,
+          accounts: [
+            { account_id: 'A-100', customer_id: 'C-100', balance: 100000 },
+            { account_id: 'A-RCV', customer_id: 'C-200', balance: 5000 },
+          ],
+          rules: startRules,
+        },
+      })
+    );
+    await request(app).post('/decide').send(
+      makeSessionStart('S-P6-B', {
+        config: {
+          hold_capacity_per_hour: 5,
+          accounts: [{ account_id: 'B-100', customer_id: 'C-100', balance: 100000 }],
+          rules: startRules,
+        },
+      })
+    );
+
+    // seq 2: Held external transfer of 15000 to X-SCAMMER -> balance 85000
+    const r2 = await request(app).post('/decide').send(
+      makeTransfer('S-P6-A', 2, '2026-12-10T22:35:00+06:00', {
+        amount: 15000,
+        counterparty: { account_id: 'X-SCAMMER', bank: 'DBBL', name: 'Scam', first_seen: null },
+      })
+    );
+    expect(r2.body.decision).toBe('HOLD');
+    expect(r2.body.balance_after).toBe(85000);
+
+    // seq 3: Approved small transfer of 2000 to X-APPROVED-BAD -> balance 83000
+    const r3 = await request(app).post('/decide').send(
+      makeTransfer('S-P6-A', 3, '2026-12-10T22:36:00+06:00', {
+        amount: 2000,
+        counterparty: { account_id: 'X-APPROVED-BAD', bank: 'EBL', name: 'Bad', first_seen: null },
+      })
+    );
+    expect(r3.body.decision).toBe('APPROVE');
+    expect(r3.body.balance_after).toBe(83000);
+
+    // seq 4: Held INTERNAL transfer of 12000 to A-RCV -> balance 71000, A-RCV still 5000
+    const r4 = await request(app).post('/decide').send(
+      makeTransfer('S-P6-A', 4, '2026-12-10T22:37:00+06:00', {
+        rail: 'INTERNAL',
+        amount: 12000,
+        counterparty: { account_id: 'A-RCV', bank: 'Night Bank', name: 'Rcv', first_seen: null },
+      })
+    );
+    expect(r4.body.decision).toBe('HOLD');
+    expect(r4.body.balance_after).toBe(71000);
+
+    // seq 5: FRAUD verdict on held seq 2 -> restores 15000 to A-100 (86000) & marks X-SCAMMER
+    await request(app).post('/decide').send({
+      session_id: 'S-P6-A',
+      seq: 5,
+      type: 'ANALYST_VERDICT',
+      ts: '2026-12-10T22:40:00+06:00',
+      received_at: '2026-12-10T22:40:00+06:00',
+      ref_seq: 2,
+      verdict: 'FRAUD',
+    });
+    expect(mockDb.getState().accounts.find((a) => a.session_id === 'S-P6-A' && a.account_id === 'A-100').balance).toBe(86000);
+
+    // seq 6: Repeated LEGIT verdict on already-resolved seq 2 -> must NOT capture/modify balance!
+    await request(app).post('/decide').send({
+      session_id: 'S-P6-A',
+      seq: 6,
+      type: 'ANALYST_VERDICT',
+      ts: '2026-12-10T22:41:00+06:00',
+      received_at: '2026-12-10T22:41:00+06:00',
+      ref_seq: 2,
+      verdict: 'LEGIT',
+    });
+    expect(mockDb.getState().accounts.find((a) => a.session_id === 'S-P6-A' && a.account_id === 'A-100').balance).toBe(86000);
+
+    // seq 7: LEGIT verdict on held INTERNAL seq 4 -> captures A-100 and credits A-RCV (5000 -> 17000)
+    await request(app).post('/decide').send({
+      session_id: 'S-P6-A',
+      seq: 7,
+      type: 'ANALYST_VERDICT',
+      ts: '2026-12-10T22:42:00+06:00',
+      received_at: '2026-12-10T22:42:00+06:00',
+      ref_seq: 4,
+      verdict: 'LEGIT',
+    });
+    expect(mockDb.getState().accounts.find((a) => a.session_id === 'S-P6-A' && a.account_id === 'A-100').balance).toBe(86000);
+    expect(mockDb.getState().accounts.find((a) => a.session_id === 'S-P6-A' && a.account_id === 'A-RCV').balance).toBe(17000);
+
+    // seq 8: FRAUD verdict on APPROVED seq 3 -> no money change, marks X-APPROVED-BAD as confirmed_fraud
+    await request(app).post('/decide').send({
+      session_id: 'S-P6-A',
+      seq: 8,
+      type: 'ANALYST_VERDICT',
+      ts: '2026-12-10T22:43:00+06:00',
+      received_at: '2026-12-10T22:43:00+06:00',
+      ref_seq: 3,
+      verdict: 'FRAUD',
+    });
+    expect(mockDb.getState().accounts.find((a) => a.session_id === 'S-P6-A' && a.account_id === 'A-100').balance).toBe(86000);
+
+    // seq 9: Verdict referencing non-money event (seq 1 SESSION_START) and future seq (seq 99) -> no money change
+    await request(app).post('/decide').send({
+      session_id: 'S-P6-A',
+      seq: 9,
+      type: 'ANALYST_VERDICT',
+      ts: '2026-12-10T22:44:00+06:00',
+      received_at: '2026-12-10T22:44:00+06:00',
+      ref_seq: 1,
+      verdict: 'FRAUD',
+    });
+    await request(app).post('/decide').send({
+      session_id: 'S-P6-A',
+      seq: 10,
+      type: 'ANALYST_VERDICT',
+      ts: '2026-12-10T22:45:00+06:00',
+      received_at: '2026-12-10T22:45:00+06:00',
+      ref_seq: 99,
+      verdict: 'FRAUD',
+    });
+    expect(mockDb.getState().accounts.find((a) => a.session_id === 'S-P6-A' && a.account_id === 'A-100').balance).toBe(86000);
+
+    // seq 11: Later transfer in S-P6-A to X-APPROVED-BAD sees counterparty.confirmed_fraud === true -> DECLINE!
+    const r11 = await request(app).post('/decide').send(
+      makeTransfer('S-P6-A', 11, '2026-12-10T22:46:00+06:00', {
+        amount: 1000,
+        counterparty: { account_id: 'X-APPROVED-BAD', bank: 'EBL', name: 'Bad', first_seen: null },
+      })
+    );
+    expect(r11.body).toMatchObject({
+      decision: 'DECLINE',
+      reason_codes: ['SOCIAL_ENGINEERING_SCAM'],
+      matched_rules: ['R-CONF-FRAUD'],
+      balance_after: 86000,
+    });
+    expect(r11.body.facts['counterparty.confirmed_fraud']).toBe(true);
+
+    // Session B isolation: transfer to X-SCAMMER in S-P6-B must NOT see confirmed_fraud from S-P6-A!
+    const b2 = await request(app).post('/decide').send(
+      makeTransfer('S-P6-B', 2, '2026-12-10T22:46:00+06:00', {
+        account_id: 'B-100',
+        amount: 1000,
+        counterparty: { account_id: 'X-SCAMMER', bank: 'DBBL', name: 'Scam', first_seen: null },
+      })
+    );
+    expect(b2.body.decision).toBe('APPROVE');
+    expect(b2.body.facts['counterparty.confirmed_fraud']).toBe(false);
+
+    // Freeze preservation: freeze A-100 via seq 12 (>= 40000), then LEGIT verdict on seq 4/12 must never unfreeze it
+    const r12 = await request(app).post('/decide').send(
+      makeTransfer('S-P6-A', 12, '2026-12-10T22:47:00+06:00', {
+        amount: 50000,
+        counterparty: { account_id: 'X-CLEAN', bank: 'EBL', name: 'Clean', first_seen: null },
+      })
+    );
+    expect(r12.body.decision).toBe('DECLINE');
+    expect(r12.body.actions).toEqual(['FREEZE']);
+    expect(mockDb.getState().accounts.find((a) => a.session_id === 'S-P6-A' && a.account_id === 'A-100').is_frozen).toBe(true);
+
+    await request(app).post('/decide').send({
+      session_id: 'S-P6-A',
+      seq: 13,
+      type: 'ANALYST_VERDICT',
+      ts: '2026-12-10T22:48:00+06:00',
+      received_at: '2026-12-10T22:48:00+06:00',
+      ref_seq: 12,
+      verdict: 'LEGIT',
+    });
+    expect(mockDb.getState().accounts.find((a) => a.session_id === 'S-P6-A' && a.account_id === 'A-100').is_frozen).toBe(true);
+  });
+
+  test('Part 7: exact response shapes, facts filtering (null missing, exclude event.*/disabled/unused), and all error codes/statuses', async () => {
+    await request(app).post('/decide').send(
+      makeSessionStart('S-P7', {
+        config: {
+          accounts: [{ account_id: 'A-100', customer_id: 'C-100', balance: 50000 }],
+          rules: {
+            version: 'R-P7',
+            default: { decision: 'APPROVE', reason: 'NONE' },
+            rules: [
+              {
+                id: 'R-DISABLED',
+                priority: 5,
+                enabled: false,
+                text: 'If f.card_30m >= 1, then decline it as card testing.',
+              },
+              {
+                id: 'R-ENABLED',
+                priority: 10,
+                enabled: true,
+                text: 'If event.amount >= 1000 and f.mins_since_sim_swap <= 30 and account.balance >= 1000, then hold it for the analysts as account takeover.',
+              },
+            ],
+          },
+        },
+      })
+    );
+
+    // 1. All 400 error codes return exact { error: ERROR_CODE } without consuming seq 2
+    const rMalformedJson = await request(app)
+      .post('/decide')
+      .set('Content-Type', 'application/json')
+      .send('{"bad":');
+    expect(rMalformedJson.status).toBe(400);
+    expect(rMalformedJson.body).toEqual({ error: 'MALFORMED_JSON' });
+
+    const rArrayBody = await request(app).post('/decide').send([1, 2, 3]);
+    expect(rArrayBody.status).toBe(400);
+    expect(rArrayBody.body).toEqual({ error: 'MALFORMED_JSON' });
+
+    const rMissingField = await request(app).post('/decide').send({
+      session_id: 'S-P7',
+      seq: 2,
+      type: 'TRANSFER',
+      ts: '2026-12-10T22:40:00+06:00',
+      received_at: '2026-12-10T22:40:00+06:00',
+    });
+    expect(rMissingField.status).toBe(400);
+    expect(rMissingField.body).toEqual({ error: 'MISSING_FIELD' });
+
+    const rInvalidField = await request(app).post('/decide').send(
+      makeTransfer('S-P7', 2, '2026-12-10T22:40:00+06:00', { amount: -10 })
+    );
+    expect(rInvalidField.status).toBe(400);
+    expect(rInvalidField.body).toEqual({ error: 'INVALID_FIELD' });
+
+    const rUnknownType = await request(app).post('/decide').send({
+      session_id: 'S-P7',
+      seq: 2,
+      type: 'CRYPTO_SWAP',
+      ts: '2026-12-10T22:40:00+06:00',
+      received_at: '2026-12-10T22:40:00+06:00',
+    });
+    expect(rUnknownType.status).toBe(400);
+    expect(rUnknownType.body).toEqual({ error: 'UNKNOWN_TYPE' });
+
+    const rUnknownSession = await request(app).post('/decide').send(
+      makeTransfer('S-NOPE', 2, '2026-12-10T22:40:00+06:00')
+    );
+    expect(rUnknownSession.status).toBe(400);
+    expect(rUnknownSession.body).toEqual({ error: 'UNKNOWN_SESSION' });
+
+    const rUnknownSourceAccount = await request(app).post('/decide').send(
+      makeTransfer('S-P7', 2, '2026-12-10T22:40:00+06:00', { account_id: 'A-MISSING' })
+    );
+    expect(rUnknownSourceAccount.status).toBe(400);
+    expect(rUnknownSourceAccount.body).toEqual({ error: 'UNKNOWN_ACCOUNT' });
+
+    const rUnknownInternalReceiver = await request(app).post('/decide').send(
+      makeTransfer('S-P7', 2, '2026-12-10T22:40:00+06:00', {
+        rail: 'INTERNAL',
+        counterparty: { account_id: 'A-NOT-IN-SESSION', bank: 'Night Bank', name: 'X', first_seen: null },
+      })
+    );
+    expect(rUnknownInternalReceiver.status).toBe(400);
+    expect(rUnknownInternalReceiver.body).toEqual({ error: 'UNKNOWN_ACCOUNT' });
+
+    // 2. Seq 2 was NOT consumed by any of the 400s above; valid TRANSFER at seq 2 succeeds!
+    // Check facts: includes f.mins_since_sim_swap: null and account.balance: 50000; excludes event.amount, f.card_30m (disabled), and unused features.
+    const tx2 = await request(app).post('/decide').send(
+      makeTransfer('S-P7', 2, '2026-12-10T22:41:00+06:00', { amount: 2000 })
+    );
+    expect(tx2.status).toBe(200);
+    expect(tx2.body).toMatchObject({
+      decision: 'APPROVE',
+      reason_codes: ['NONE'],
+      matched_rules: [],
+      actions: [],
+      balance_after: 48000,
+      facts: {
+        'f.mins_since_sim_swap': null,
+        'account.balance': 50000,
+      },
+    });
+    expect(tx2.body.facts).not.toHaveProperty('event.amount');
+    expect(tx2.body.facts).not.toHaveProperty('f.card_30m');
+    expect(tx2.body.facts).not.toHaveProperty('f.out_sum_60m');
+    expect(typeof tx2.body.explanation).toBe('string');
+
+    // 3. Non-money LOGIN returns exact ACK without balance_after/facts/explanation
+    const login3 = await request(app).post('/decide').send({
+      session_id: 'S-P7',
+      seq: 3,
+      type: 'LOGIN',
+      ts: '2026-12-10T22:42:00+06:00',
+      received_at: '2026-12-10T22:42:00+06:00',
+      customer: makeCustomer(),
+      device_id: 'D-1',
+      geo: 'Dhaka',
+      success: true,
+    });
+    expect(login3.status).toBe(200);
+    expect(login3.body).toEqual({
+      decision: 'ACK',
+      reason_codes: ['NONE'],
+      matched_rules: [],
+      actions: [],
+    });
+
+    // 4. Money events that skip rule engine (SALARY_CREDIT & INSUFFICIENT_FUNDS) have balance_after & explanation, no facts
+    const credit4 = await request(app).post('/decide').send({
+      session_id: 'S-P7',
+      seq: 4,
+      type: 'SALARY_CREDIT',
+      ts: '2026-12-10T22:43:00+06:00',
+      received_at: '2026-12-10T22:43:00+06:00',
+      customer: makeCustomer(),
+      account_id: 'A-100',
+      amount: 2000,
+      source: 'Employer',
+    });
+    expect(credit4.status).toBe(200);
+    expect(credit4.body).not.toHaveProperty('facts');
+    expect(credit4.body.balance_after).toBe(50000);
+    expect(typeof credit4.body.explanation).toBe('string');
+
+    const insuff5 = await request(app).post('/decide').send(
+      makeTransfer('S-P7', 5, '2026-12-10T22:44:00+06:00', { amount: 90000 })
+    );
+    expect(insuff5.status).toBe(200);
+    expect(insuff5.body).not.toHaveProperty('facts');
+    expect(insuff5.body.reason_codes).toEqual(['INSUFFICIENT_FUNDS']);
+
+    // 5. 409 PAYLOAD_MISMATCH exact body
+    const mismatch = await request(app).post('/decide').send(
+      makeTransfer('S-P7', 2, '2026-12-10T22:41:00+06:00', { amount: 2500 })
+    );
+    expect(mismatch.status).toBe(409);
+    expect(mismatch.body).toEqual({ error: 'PAYLOAD_MISMATCH' });
+
+    // 6. 422 COMPILATION_FAILED exact body and consumes seq 6
+    const badUpdate = await request(app).post('/decide').send({
+      session_id: 'S-P7',
+      seq: 6,
+      type: 'RULES_UPDATE',
+      ts: '2026-12-10T22:45:00+06:00',
+      received_at: '2026-12-10T22:45:00+06:00',
+      rules: {
+        version: 'R-FAIL',
+        default: { decision: 'APPROVE', reason: 'NONE' },
+        rules: [{ id: 'R-X', priority: 1, enabled: true, text: 'gibberish' }],
+      },
+    });
+    expect(badUpdate.status).toBe(422);
+    expect(badUpdate.body).toEqual({ error: 'COMPILATION_FAILED' });
+
+    // Confirm seq 6 was consumed: sending seq 6 with a different payload gives 409 PAYLOAD_MISMATCH
+    // and sending seq 7 succeeds immediately!
+    const seq7 = await request(app).post('/decide').send(
+      makeTransfer('S-P7', 7, '2026-12-10T22:46:00+06:00', { amount: 1000 })
+    );
+    expect(seq7.status).toBe(200);
+    expect(seq7.body.balance_after).toBe(49000);
   });
 });

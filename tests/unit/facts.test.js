@@ -354,8 +354,8 @@ describe('Facts & Feature Engine', () => {
       ],
     });
     expect(res.success).toBe(true);
-    expect(res.compiledRules.rules[0].decision).toBe('DECLINE');
-    expect(res.compiledRules.rules[0].reason_code).toBe('CARD_TESTING');
+    expect(res.compiledRules.rules[0].then.decision).toBe('DECLINE');
+    expect(res.compiledRules.rules[0].then.reason).toBe('CARD_TESTING');
   });
 
   test('computeFact falls back to dotted-path extraction for event fields', () => {

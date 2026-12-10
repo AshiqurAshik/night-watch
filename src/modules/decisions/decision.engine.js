@@ -44,38 +44,72 @@ async function loadHistoryEvents(client, sessionId, beforeSeq) {
 }
 
 async function evaluateMonetaryEvent(client, session, event, compiledRules) {
+  const isIncoming = INCOMING_EVENTS.has(event.type);
+  const isInternalTransfer =
+    event.type === EVENT_TYPES.TRANSFER &&
+    event.rail === 'INTERNAL' &&
+    event.counterparty &&
+    event.counterparty.account_id;
+
+  // Lock source (and receiver for INTERNAL transfers) in deterministic order to avoid deadlocks
+  if (isInternalTransfer && event.counterparty.account_id !== event.account_id) {
+    const idsToLock = [event.account_id, event.counterparty.account_id].sort();
+    for (const id of idsToLock) {
+      await balanceService.findAccount(client, session.session_id, id, true);
+    }
+  }
+
   const account = await balanceService.findAccount(client, session.session_id, event.account_id, true);
   if (!account) {
     return null;
   }
 
-  const isOutgoing = OUTGOING_EVENTS.has(event.type);
-  const isIncoming = INCOMING_EVENTS.has(event.type);
+  // Step 1: Always credit money-in events (even when frozen); skip rule evaluation
+  if (isIncoming) {
+    const balanceAfter = await balanceService.creditAccount(
+      client,
+      session.session_id,
+      account.account_id,
+      event.amount,
+      event.seq,
+      'CREDIT'
+    );
 
-  if (account.is_frozen && isOutgoing) {
+    return buildDecisionResponse({
+      decision: DECISIONS.APPROVE,
+      reason_codes: [REASON_CODES.NONE],
+      matched_rules: [],
+      actions: [],
+      balance_after: balanceAfter,
+      explanation: `APPROVE credit of ${event.amount} to ${account.account_id} (${event.type}); balance_after=${balanceAfter}.`,
+    });
+  }
+
+  // Step 2: Check whether the source account is frozen
+  if (account.is_frozen) {
     return buildDecisionResponse({
       decision: DECISIONS.DECLINE,
       reason_codes: [REASON_CODES.ACCOUNT_FROZEN],
       matched_rules: [],
       actions: [],
       balance_after: account.balance,
-      facts: {},
-      explanation: `DECLINE because account ${account.account_id} is frozen.`,
+      explanation: `DECLINE because account ${account.account_id} is frozen (${REASON_CODES.ACCOUNT_FROZEN}).`,
     });
   }
 
-  if (isOutgoing && event.amount > account.balance) {
+  // Step 3: Check available funds
+  if (event.amount > account.balance) {
     return buildDecisionResponse({
       decision: DECISIONS.DECLINE,
       reason_codes: [REASON_CODES.INSUFFICIENT_FUNDS],
       matched_rules: [],
       actions: [],
       balance_after: account.balance,
-      facts: {},
-      explanation: `DECLINE because available balance ${account.balance} is less than ${event.amount}.`,
+      explanation: `DECLINE because available balance ${account.balance} is less than ${event.amount} (${REASON_CODES.INSUFFICIENT_FUNDS}).`,
     });
   }
 
+  // Step 4: Evaluate the active ruleset
   const historyEvents = await loadHistoryEvents(client, session.session_id, event.seq);
   const fraudulentPayees = await loadFraudulentPayees(client, session.session_id);
 
@@ -88,63 +122,84 @@ async function evaluateMonetaryEvent(client, session, event, compiledRules) {
   });
 
   let finalDecision = ruleResult.decision;
-  let finalReasonCodes = ruleResult.reason_codes;
-  let finalMatchedRules = ruleResult.matched_rules;
-  let finalActions = ruleResult.actions;
+  let finalReasonCodes = [...ruleResult.reason_codes];
+  const finalMatchedRules = [...ruleResult.matched_rules];
+  let finalActions = [...ruleResult.actions];
   let finalExplanation = ruleResult.explanation;
   let balanceAfter = account.balance;
 
-  for (const action of finalActions) {
-    if (action === 'FREEZE_ACCOUNT') {
-      await freezeService.freezeAccount(client, session.session_id, account.account_id);
-    } else if (action === 'UNFREEZE_ACCOUNT') {
-      await freezeService.unfreezeAccount(client, session.session_id, account.account_id);
+  // Step 5: Enforce Dhaka clock-hour HOLD capacity
+  if (finalDecision === DECISIONS.HOLD) {
+    const holdsInHour = await holdService.countHoldsInDhakaHour(
+      client,
+      session.session_id,
+      event.ts
+    );
+
+    if (holdsInHour >= session.hold_capacity_per_hour) {
+      finalDecision = DECISIONS.APPROVE;
+      finalReasonCodes = [REASON_CODES.HOLD_CAPACITY_EXCEEDED];
+      finalActions = [];
+      finalExplanation = `APPROVE due to ${REASON_CODES.HOLD_CAPACITY_EXCEEDED} (Dhaka hour capacity ${session.hold_capacity_per_hour} exhausted); matched_rules=${finalMatchedRules.join(',') || 'none'}.`;
     }
   }
 
-  if (finalDecision === DECISIONS.HOLD && isOutgoing) {
-    const holdsInHour = await holdService.countHoldsInHour(client, session.session_id, event.ts);
-    if (holdsInHour >= session.hold_capacity_per_hour) {
-      finalDecision = DECISIONS.DECLINE;
-      finalReasonCodes = [REASON_CODES.HOLD_CAPACITY_EXCEEDED];
-      finalExplanation = `DECLINE due to ${REASON_CODES.HOLD_CAPACITY_EXCEEDED} (capacity ${session.hold_capacity_per_hour}/hour).`;
-    } else {
-      balanceAfter = await balanceService.debitAccount(
-        client,
-        session.session_id,
-        account.account_id,
-        event.amount,
-        event.seq,
-        'HOLD'
-      );
-      await holdService.createHold(
-        client,
-        session.session_id,
-        event.seq,
-        account.account_id,
-        event.amount,
-        event.ts
-      );
-    }
+  // Step 6: Apply any required freeze (only when final decision is DECLINE and freeze: true matched)
+  if (finalDecision === DECISIONS.DECLINE && finalActions.includes('FREEZE')) {
+    await freezeService.freezeAccount(client, session.session_id, account.account_id);
+    finalActions = ['FREEZE'];
+  } else {
+    finalActions = [];
+  }
+
+  // Step 7: Apply money effect and set balance_after
+  if (finalDecision === DECISIONS.HOLD) {
+    balanceAfter = await balanceService.debitAccount(
+      client,
+      session.session_id,
+      account.account_id,
+      event.amount,
+      event.seq,
+      'HOLD'
+    );
+    await holdService.createHold(
+      client,
+      session.session_id,
+      event.seq,
+      account.account_id,
+      event.amount,
+      event.ts
+    );
   } else if (finalDecision === DECISIONS.APPROVE) {
-    if (isOutgoing) {
-      balanceAfter = await balanceService.debitAccount(
+    balanceAfter = await balanceService.debitAccount(
+      client,
+      session.session_id,
+      account.account_id,
+      event.amount,
+      event.seq,
+      'DEBIT'
+    );
+
+    if (isInternalTransfer) {
+      const receiver = await balanceService.findAccount(
         client,
         session.session_id,
-        account.account_id,
-        event.amount,
-        event.seq,
-        'DEBIT'
+        event.counterparty.account_id,
+        true
       );
-    } else if (isIncoming) {
-      balanceAfter = await balanceService.creditAccount(
-        client,
-        session.session_id,
-        account.account_id,
-        event.amount,
-        event.seq,
-        'CREDIT'
-      );
+      if (receiver) {
+        await balanceService.creditAccount(
+          client,
+          session.session_id,
+          receiver.account_id,
+          event.amount,
+          event.seq,
+          'INTERNAL_CREDIT'
+        );
+        if (receiver.account_id === account.account_id) {
+          balanceAfter = Number((balanceAfter + Number(event.amount)).toFixed(2));
+        }
+      }
     }
   }
 

@@ -11,30 +11,11 @@ const {
   payloadMismatch,
   staleSeq,
 } = require('../../utils/errors');
+const { withSessionLock, clearSessionLocks } = require('../../utils/sessionLock');
 
-// Per-session isolation state: lock chains, gap timers, and out-of-order waiters
-const sessionLocks = new Map();
+// Per-session isolation state: gap timers and out-of-order waiters
 const sessionTimers = new Map();
 const sessionWaiters = new Map();
-
-function withSessionLock(sessionId, fn) {
-  const previous = sessionLocks.get(sessionId) || Promise.resolve();
-  const next = previous.then(fn, fn);
-  const cleanup = next.then(
-    () => {
-      if (sessionLocks.get(sessionId) === cleanup) {
-        sessionLocks.delete(sessionId);
-      }
-    },
-    () => {
-      if (sessionLocks.get(sessionId) === cleanup) {
-        sessionLocks.delete(sessionId);
-      }
-    }
-  );
-  sessionLocks.set(sessionId, cleanup);
-  return next;
-}
 
 function registerWaiter(sessionId, seq) {
   let seqMap = sessionWaiters.get(sessionId);
@@ -210,7 +191,7 @@ async function handleGapTimeout(sessionId) {
           client,
           sessionId,
           s,
-          { error: staleErr.errorCode, message: staleErr.message },
+          { error: staleErr.errorCode },
           staleErr.statusCode
         );
         await sessionRepository.updateLastProcessedSeq(client, sessionId, s);
@@ -274,6 +255,22 @@ async function handleEvent(event) {
         const account = await balanceService.findAccount(client, sessionId, event.account_id);
         if (!account) {
           throw unknownAccount(event.account_id);
+        }
+      }
+
+      if (
+        event.type === 'TRANSFER' &&
+        event.rail === 'INTERNAL' &&
+        event.counterparty &&
+        event.counterparty.account_id
+      ) {
+        const receiver = await balanceService.findAccount(
+          client,
+          sessionId,
+          event.counterparty.account_id
+        );
+        if (!receiver) {
+          throw unknownAccount(event.counterparty.account_id);
         }
       }
 
@@ -391,7 +388,7 @@ function clearAllTimers() {
     sessionTimers.delete(sessionId);
   }
   sessionWaiters.clear();
-  sessionLocks.clear();
+  clearSessionLocks();
 }
 
 module.exports = {

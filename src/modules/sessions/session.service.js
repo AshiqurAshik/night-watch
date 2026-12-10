@@ -4,7 +4,9 @@ const eventRepository = require('../events/event.repository');
 const ruleCompiler = require('../rules/rule.compiler');
 const { buildAckResponse } = require('../decisions/decision.response');
 const { arePayloadsEqual } = require('../../utils/json');
-const { payloadMismatch, compilationFailed } = require('../../utils/errors');
+const { payloadMismatch } = require('../../utils/errors');
+const { ERROR_CODES } = require('../../utils/constants');
+const { withSessionLock } = require('../../utils/sessionLock');
 
 async function resolveDuplicateSessionStart(event) {
   const client = await pool.connect();
@@ -23,79 +25,98 @@ async function resolveDuplicateSessionStart(event) {
 }
 
 async function startSession(event) {
-  const client = await pool.connect();
-  let transactionStarted = false;
+  return withSessionLock(event.session_id, async () => {
+    const client = await pool.connect();
+    let transactionStarted = false;
 
-  try {
-    await client.query('BEGIN');
-    transactionStarted = true;
+    try {
+      await client.query('BEGIN');
+      transactionStarted = true;
 
-    const existing = await sessionRepository.findSession(client, event.session_id, true);
+      const existing = await sessionRepository.findSession(client, event.session_id, true);
 
-    if (existing) {
-      const existingEvent = await eventRepository.findEvent(client, event.session_id, event.seq);
-      if (existingEvent && arePayloadsEqual(existingEvent.payload, event)) {
+      if (existing) {
+        const existingEvent = await eventRepository.findEvent(client, event.session_id, event.seq);
+        if (existingEvent && arePayloadsEqual(existingEvent.payload, event)) {
+          await client.query('COMMIT');
+          transactionStarted = false;
+          return {
+            status: existingEvent.http_status || 200,
+            body: existingEvent.response || buildAckResponse(),
+          };
+        }
+        throw payloadMismatch(event.session_id, event.seq);
+      }
+
+      await sessionRepository.createSession(client, event);
+
+      await sessionRepository.createAccounts(
+        client,
+        event.session_id,
+        event.config.accounts
+      );
+
+      const compileResult = ruleCompiler.compileRuleset(event.config.rules);
+
+      if (!compileResult.success) {
+        await sessionRepository.createRuleset(
+          client,
+          event.session_id,
+          event.config.rules,
+          null,
+          false,
+          false
+        );
+
+        const errorBody = {
+          error: ERROR_CODES.COMPILATION_FAILED,
+        };
+
+        await eventRepository.saveEvent(client, event, errorBody, 422, 'PROCESSED');
         await client.query('COMMIT');
         transactionStarted = false;
+
         return {
-          status: existingEvent.http_status || 200,
-          body: existingEvent.response || buildAckResponse(),
+          status: 422,
+          body: errorBody,
         };
       }
-      throw payloadMismatch(event.session_id, event.seq);
-    }
 
-    const compileResult = ruleCompiler.compileRuleset(event.config.rules);
-    if (!compileResult.success) {
-      const err = compilationFailed(
-        `Initial ruleset compilation failed: ${compileResult.errors.join('; ')}`
+      const ackResponse = buildAckResponse();
+
+      await sessionRepository.createRuleset(
+        client,
+        event.session_id,
+        event.config.rules,
+        compileResult.compiledRules,
+        true,
+        true
       );
-      err.errors = compileResult.errors;
-      throw err;
-    }
 
-    const ackResponse = buildAckResponse();
+      await eventRepository.saveEvent(client, event, ackResponse, 200, 'PROCESSED');
 
-    await sessionRepository.createSession(client, event);
-
-    await sessionRepository.createAccounts(
-      client,
-      event.session_id,
-      event.config.accounts
-    );
-
-    await sessionRepository.createRuleset(
-      client,
-      event.session_id,
-      event.config.rules,
-      compileResult.compiledRules,
-      true,
-      true
-    );
-
-    await eventRepository.saveEvent(client, event, ackResponse, 200, 'PROCESSED');
-
-    await client.query('COMMIT');
-    transactionStarted = false;
-
-    return {
-      status: 200,
-      body: ackResponse,
-    };
-  } catch (error) {
-    if (transactionStarted) {
-      await client.query('ROLLBACK');
+      await client.query('COMMIT');
       transactionStarted = false;
-    }
 
-    if (error.code === '23505') {
-      return resolveDuplicateSessionStart(event);
-    }
+      return {
+        status: 200,
+        body: ackResponse,
+      };
+    } catch (error) {
+      if (transactionStarted) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+      }
 
-    throw error;
-  } finally {
-    client.release();
-  }
+      if (error.code === '23505') {
+        return resolveDuplicateSessionStart(event);
+      }
+
+      throw error;
+    } finally {
+      client.release();
+    }
+  });
 }
 
 module.exports = {

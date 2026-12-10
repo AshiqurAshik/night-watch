@@ -1,4 +1,5 @@
 const { AppError } = require('../utils/errors');
+const { ERROR_CODES } = require('../utils/constants');
 
 function errorMiddleware(error, req, res, next) {
   if (res.headersSent) {
@@ -12,29 +13,20 @@ function errorMiddleware(error, req, res, next) {
     'body' in error
   ) {
     return res.status(400).json({
-      error: 'INVALID_REQUEST',
-      message: 'Request body contains invalid JSON.',
+      error: ERROR_CODES.MALFORMED_JSON,
     });
   }
 
   if (error instanceof AppError) {
-    const payload = {
+    return res.status(error.statusCode).json({
       error: error.errorCode,
-      message: error.message,
-    };
-
-    if (error.errors) {
-      payload.errors = error.errors;
-    }
-
-    return res.status(error.statusCode).json(payload);
+    });
   }
 
   console.error(error);
 
   return res.status(500).json({
     error: 'INTERNAL_SERVER_ERROR',
-    message: 'An unexpected error occurred.',
   });
 }
 

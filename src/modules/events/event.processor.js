@@ -44,8 +44,6 @@ async function processSingleEvent(client, session, event, { alreadyPending = fal
       httpStatus = 422;
       response = {
         error: ERROR_CODES.COMPILATION_FAILED,
-        message: `Ruleset compilation failed: ${compileResult.errors.join('; ')}`,
-        errors: compileResult.errors,
       };
     }
   } else if (event.type === EVENT_TYPES.ANALYST_VERDICT) {
@@ -54,7 +52,8 @@ async function processSingleEvent(client, session, event, { alreadyPending = fal
       session.session_id,
       event.ref_seq,
       event.verdict,
-      event.ts
+      event.ts,
+      event.seq
     );
   } else if (MONETARY_EVENTS.has(event.type)) {
     const activeRuleset = await sessionRepository.findActiveRuleset(client, session.session_id);

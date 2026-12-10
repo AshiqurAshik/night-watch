@@ -18,15 +18,20 @@ function buildDecisionResponse({
   facts,
   explanation,
 }) {
-  return {
+  const response = {
     decision,
     reason_codes: reason_codes && reason_codes.length > 0 ? reason_codes : [REASON_CODES.NONE],
     matched_rules: matched_rules || [],
     actions: actions || [],
     balance_after,
-    facts: facts || {},
-    explanation: explanation || '',
   };
+
+  if (facts !== undefined) {
+    response.facts = facts;
+  }
+
+  response.explanation = explanation || '';
+  return response;
 }
 
 module.exports = {

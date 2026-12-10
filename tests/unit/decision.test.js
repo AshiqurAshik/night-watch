@@ -50,15 +50,19 @@ describe('Request validation', () => {
     };
   }
 
-  test('rejects an empty request', () => {
-    const { res, next } = runValidation({});
+  test('rejects non-object bodies with 400 MALFORMED_JSON and empty object with 400 MISSING_FIELD', () => {
+    const nonObject = runValidation([]);
+    expect(nonObject.res.statusCode).toBe(400);
+    expect(nonObject.res.response).toEqual({ error: 'MALFORMED_JSON' });
+    expect(nonObject.next).not.toHaveBeenCalled();
 
-    expect(res.statusCode).toBe(400);
-    expect(res.response.error).toBe('INVALID_REQUEST');
-    expect(next).not.toHaveBeenCalled();
+    const empty = runValidation({});
+    expect(empty.res.statusCode).toBe(400);
+    expect(empty.res.response).toEqual({ error: 'MISSING_FIELD' });
+    expect(empty.next).not.toHaveBeenCalled();
   });
 
-  test('rejects an unsupported event type', () => {
+  test('rejects an unsupported event type with 400 UNKNOWN_TYPE', () => {
     const { res, next } = runValidation({
       session_id: 'S-001',
       seq: 1,
@@ -68,7 +72,7 @@ describe('Request validation', () => {
     });
 
     expect(res.statusCode).toBe(400);
-    expect(res.response.message).toBe('Unsupported event type.');
+    expect(res.response).toEqual({ error: 'UNKNOWN_TYPE' });
     expect(next).not.toHaveBeenCalled();
   });
 
@@ -79,25 +83,25 @@ describe('Request validation', () => {
     expect(next).toHaveBeenCalledTimes(1);
   });
 
-  test('rejects invalid envelope fields (seq <= 0, bad timestamps, received_at < ts)', () => {
-    expect(runValidation(null).res.statusCode).toBe(400);
-    expect(runValidation([]).res.statusCode).toBe(400);
-    expect(runValidation(baseEnvelope({ session_id: '' })).res.statusCode).toBe(400);
-    expect(runValidation(baseEnvelope({ seq: 0 })).res.statusCode).toBe(400);
-    expect(runValidation(baseEnvelope({ seq: '2' })).res.statusCode).toBe(400);
-    expect(runValidation(baseEnvelope({ ts: '2026-12-10T23:00:00Z' })).res.statusCode).toBe(400);
+  test('rejects invalid envelope fields with exact error codes', () => {
+    expect(runValidation(null).res.response).toEqual({ error: 'MALFORMED_JSON' });
+    expect(runValidation(baseEnvelope({ session_id: null })).res.response).toEqual({ error: 'MISSING_FIELD' });
+    expect(runValidation(baseEnvelope({ session_id: '' })).res.response).toEqual({ error: 'INVALID_FIELD' });
+    expect(runValidation(baseEnvelope({ seq: 0 })).res.response).toEqual({ error: 'INVALID_FIELD' });
+    expect(runValidation(baseEnvelope({ seq: '2' })).res.response).toEqual({ error: 'INVALID_FIELD' });
+    expect(runValidation(baseEnvelope({ ts: '2026-12-10T23:00:00Z' })).res.response).toEqual({ error: 'INVALID_FIELD' });
     expect(
       runValidation(
         baseEnvelope({
           ts: '2026-12-10T23:05:00+06:00',
           received_at: '2026-12-10T23:00:00+06:00',
         })
-      ).res.statusCode
-    ).toBe(400);
+      ).res.response
+    ).toEqual({ error: 'INVALID_FIELD' });
   });
 
   test('rejects SESSION_START when seq !== 1 or config is invalid', () => {
-    const { res } = runValidation(
+    const badSeq = runValidation(
       baseEnvelope({
         seq: 2,
         type: 'SESSION_START',
@@ -111,7 +115,8 @@ describe('Request validation', () => {
         },
       })
     );
-    expect(res.statusCode).toBe(400);
+    expect(badSeq.res.statusCode).toBe(400);
+    expect(badSeq.res.response).toEqual({ error: 'INVALID_FIELD' });
 
     const badWindow = runValidation(
       baseEnvelope({
@@ -128,9 +133,10 @@ describe('Request validation', () => {
       })
     );
     expect(badWindow.res.statusCode).toBe(400);
+    expect(badWindow.res.response).toEqual({ error: 'INVALID_FIELD' });
   });
 
-  test('rejects missing required fields and invalid field types for TRANSFER and LOGIN', () => {
+  test('rejects missing required fields and invalid field types for TRANSFER, BILL_PAY, and LOGIN', () => {
     const missingTransferField = runValidation(
       baseEnvelope({
         type: 'TRANSFER',
@@ -140,7 +146,7 @@ describe('Request validation', () => {
       })
     );
     expect(missingTransferField.res.statusCode).toBe(400);
-    expect(missingTransferField.res.response.message).toContain('Missing required field');
+    expect(missingTransferField.res.response).toEqual({ error: 'MISSING_FIELD' });
 
     const badAmount = runValidation(
       baseEnvelope({
@@ -152,6 +158,7 @@ describe('Request validation', () => {
       })
     );
     expect(badAmount.res.statusCode).toBe(400);
+    expect(badAmount.res.response).toEqual({ error: 'INVALID_FIELD' });
 
     const badLogin = runValidation(
       baseEnvelope({
@@ -163,6 +170,7 @@ describe('Request validation', () => {
       })
     );
     expect(badLogin.res.statusCode).toBe(400);
+    expect(badLogin.res.response).toEqual({ error: 'INVALID_FIELD' });
   });
 
   test('preserves unknown additional fields on valid events', () => {

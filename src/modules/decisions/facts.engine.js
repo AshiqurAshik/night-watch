@@ -191,9 +191,14 @@ function computeBuiltInFact(keyword, context) {
       const earlier = getEarlierHistory(event, historyEvents);
       const bySeq = new Map(earlier.map((e) => [e.seq, e]));
       for (const prev of earlier) {
-        if (prev.type === EVENT_TYPES.ANALYST_VERDICT && prev.verdict === 'FRAUD') {
+        if (prev.type === EVENT_TYPES.ANALYST_VERDICT && prev.verdict === 'FRAUD' && prev.ref_seq < prev.seq) {
           const ref = bySeq.get(prev.ref_seq);
-          if (ref && ref.counterparty && ref.counterparty.account_id === targetPayee) {
+          if (
+            ref &&
+            ref.type === EVENT_TYPES.TRANSFER &&
+            ref.counterparty &&
+            ref.counterparty.account_id === targetPayee
+          ) {
             return true;
           }
         }
