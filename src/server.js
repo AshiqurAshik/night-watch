@@ -1,6 +1,7 @@
 const app = require('./app');
 const env = require('./config/env');
 const pool = require('./config/database');
+const eventSequencer = require('./modules/events/event.sequencer');
 
 const server = app.listen(env.PORT, () => {
   console.log(`Night Watch server running on port ${env.PORT}`);
@@ -8,6 +9,7 @@ const server = app.listen(env.PORT, () => {
 
 async function shutdown(signal) {
   console.log(`${signal} received. Shutting down...`);
+  eventSequencer.clearAllTimers();
 
   server.close(async () => {
     try {

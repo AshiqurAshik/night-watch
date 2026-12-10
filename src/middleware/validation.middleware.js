@@ -116,6 +116,7 @@ function validateConfig(config) {
   if (
     !isTimestamp(config.night_start) ||
     !isTimestamp(config.night_end) ||
+    new Date(config.night_end) <= new Date(config.night_start) ||
     !Number.isInteger(config.hold_capacity_per_hour) ||
     config.hold_capacity_per_hour < 0 ||
     !Number.isInteger(config.gap_timeout_ms) ||
@@ -127,15 +128,38 @@ function validateConfig(config) {
     return false;
   }
 
-  return config.accounts.every(
-    (account) =>
-      isObject(account) &&
-      isNonEmptyString(account.account_id) &&
-      isNonEmptyString(account.customer_id) &&
-      Number.isInteger(account.balance) &&
-      account.balance >= 0,
-  );
+  const seenAccountIds = new Set();
+  return config.accounts.every((account) => {
+    if (
+      !isObject(account) ||
+      !isNonEmptyString(account.account_id) ||
+      !isNonEmptyString(account.customer_id) ||
+      !Number.isInteger(account.balance) ||
+      account.balance < 0
+    ) {
+      return false;
+    }
+
+    if (seenAccountIds.has(account.account_id)) {
+      return false;
+    }
+    seenAccountIds.add(account.account_id);
+    return true;
+  });
 }
+
+const STRING_FIELDS = [
+  'biller_category',
+  'card_id',
+  'old_device_id',
+  'new_device_id',
+  'device_id',
+  'geo',
+  'agent_id',
+  'method',
+  'source_country',
+  'source',
+];
 
 function validateEventFields(body) {
   const requiredFields = EVENT_FIELDS[body.type];
@@ -144,9 +168,19 @@ function validateEventFields(body) {
     return 'Unsupported event type.';
   }
 
+  if (body.type === 'SESSION_START' && body.seq !== 1) {
+    return 'SESSION_START must have seq 1.';
+  }
+
   for (const field of requiredFields) {
     if (body[field] === undefined || body[field] === null) {
       return `Missing required field: ${field}`;
+    }
+  }
+
+  for (const field of STRING_FIELDS) {
+    if (body[field] !== undefined && !isNonEmptyString(body[field])) {
+      return `${field} must be a non-empty string.`;
     }
   }
 

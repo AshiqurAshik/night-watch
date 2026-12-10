@@ -23,7 +23,31 @@ describe('Request validation', () => {
 
     validateRequest(req, res, next);
 
-    return { res, next };
+    return { res, next, req };
+  }
+
+  function baseEnvelope(overrides = {}) {
+    return {
+      session_id: 'S-001',
+      seq: 2,
+      type: 'SESSION_END',
+      ts: '2026-12-10T23:00:00+06:00',
+      received_at: '2026-12-10T23:00:01+06:00',
+      ...overrides,
+    };
+  }
+
+  function validCustomer(overrides = {}) {
+    return {
+      id: 'C-101',
+      segment: 'SALARIED',
+      age_band: '26-35',
+      account_age_days: 365,
+      last_active_days: 1,
+      avg_monthly_out: 25000,
+      home_geo: 'Dhaka',
+      ...overrides,
+    };
   }
 
   test('rejects an empty request', () => {
@@ -49,15 +73,109 @@ describe('Request validation', () => {
   });
 
   test('accepts a valid SESSION_END envelope', () => {
-    const { res, next } = runValidation({
-      session_id: 'S-001',
-      seq: 2,
-      type: 'SESSION_END',
-      ts: '2026-12-10T23:00:00+06:00',
-      received_at: '2026-12-10T23:00:01+06:00',
-    });
+    const { res, next } = runValidation(baseEnvelope());
 
     expect(res.statusCode).toBeNull();
     expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  test('rejects invalid envelope fields (seq <= 0, bad timestamps, received_at < ts)', () => {
+    expect(runValidation(null).res.statusCode).toBe(400);
+    expect(runValidation([]).res.statusCode).toBe(400);
+    expect(runValidation(baseEnvelope({ session_id: '' })).res.statusCode).toBe(400);
+    expect(runValidation(baseEnvelope({ seq: 0 })).res.statusCode).toBe(400);
+    expect(runValidation(baseEnvelope({ seq: '2' })).res.statusCode).toBe(400);
+    expect(runValidation(baseEnvelope({ ts: '2026-12-10T23:00:00Z' })).res.statusCode).toBe(400);
+    expect(
+      runValidation(
+        baseEnvelope({
+          ts: '2026-12-10T23:05:00+06:00',
+          received_at: '2026-12-10T23:00:00+06:00',
+        })
+      ).res.statusCode
+    ).toBe(400);
+  });
+
+  test('rejects SESSION_START when seq !== 1 or config is invalid', () => {
+    const { res } = runValidation(
+      baseEnvelope({
+        seq: 2,
+        type: 'SESSION_START',
+        config: {
+          night_start: '2026-12-10T22:30:00+06:00',
+          night_end: '2026-12-11T04:00:00+06:00',
+          hold_capacity_per_hour: 5,
+          gap_timeout_ms: 1500,
+          accounts: [{ account_id: 'A-1', customer_id: 'C-1', balance: 1000 }],
+          rules: { version: 'R-1', default: { decision: 'APPROVE', reason: 'NONE' }, rules: [] },
+        },
+      })
+    );
+    expect(res.statusCode).toBe(400);
+
+    const badWindow = runValidation(
+      baseEnvelope({
+        seq: 1,
+        type: 'SESSION_START',
+        config: {
+          night_start: '2026-12-11T04:00:00+06:00',
+          night_end: '2026-12-10T22:30:00+06:00',
+          hold_capacity_per_hour: 5,
+          gap_timeout_ms: 1500,
+          accounts: [{ account_id: 'A-1', customer_id: 'C-1', balance: 1000 }],
+          rules: { version: 'R-1', default: { decision: 'APPROVE', reason: 'NONE' }, rules: [] },
+        },
+      })
+    );
+    expect(badWindow.res.statusCode).toBe(400);
+  });
+
+  test('rejects missing required fields and invalid field types for TRANSFER and LOGIN', () => {
+    const missingTransferField = runValidation(
+      baseEnvelope({
+        type: 'TRANSFER',
+        customer: validCustomer(),
+        account_id: 'A-1',
+        amount: 500,
+      })
+    );
+    expect(missingTransferField.res.statusCode).toBe(400);
+    expect(missingTransferField.res.response.message).toContain('Missing required field');
+
+    const badAmount = runValidation(
+      baseEnvelope({
+        type: 'BILL_PAY',
+        customer: validCustomer(),
+        account_id: 'A-1',
+        amount: -100,
+        biller_category: 'UTILITY',
+      })
+    );
+    expect(badAmount.res.statusCode).toBe(400);
+
+    const badLogin = runValidation(
+      baseEnvelope({
+        type: 'LOGIN',
+        customer: validCustomer(),
+        device_id: '',
+        geo: 'Dhaka',
+        success: 'yes',
+      })
+    );
+    expect(badLogin.res.statusCode).toBe(400);
+  });
+
+  test('preserves unknown additional fields on valid events', () => {
+    const { res, next, req } = runValidation(
+      baseEnvelope({
+        type: 'SIM_SWAP',
+        customer: validCustomer(),
+        extra_metadata: { carrier: 'GP', tower_id: 42 },
+      })
+    );
+
+    expect(res.statusCode).toBeNull();
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.body.extra_metadata).toEqual({ carrier: 'GP', tower_id: 42 });
   });
 });

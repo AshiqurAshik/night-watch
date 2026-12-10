@@ -1,3 +1,5 @@
+const { AppError } = require('../utils/errors');
+
 function errorMiddleware(error, req, res, next) {
   if (res.headersSent) {
     return next(error);
@@ -13,6 +15,19 @@ function errorMiddleware(error, req, res, next) {
       error: 'INVALID_REQUEST',
       message: 'Request body contains invalid JSON.',
     });
+  }
+
+  if (error instanceof AppError) {
+    const payload = {
+      error: error.errorCode,
+      message: error.message,
+    };
+
+    if (error.errors) {
+      payload.errors = error.errors;
+    }
+
+    return res.status(error.statusCode).json(payload);
   }
 
   console.error(error);
